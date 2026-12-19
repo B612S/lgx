@@ -34,11 +34,28 @@ func accessibilityGranted() -> Bool { AXIsProcessTrusted() }
 // MARK: - Keeping the display awake while a client streams
 
 var sleepAssertion: IOPMAssertionID = 0
+var wakeAssertion: IOPMAssertionID = 0
 var displayAwake = false
 
 func setDisplayAwake(_ on: Bool) {
     guard on != displayAwake else { return }
     if on {
+        // A sleeping or clamshelled display is absent from SCShareableContent,
+        // so ScreenCaptureKit sees no display to capture. The PreventUserIdle-
+        // DisplaySleep assertion below keeps an awake display on but does not
+        // power one back on; declare remote user activity first. The helper
+        // retries briefly, so the wake does not have to win the race against
+        // the session's first capture attempt.
+        var wake: IOPMAssertionID = 0
+        let wakeStatus = IOPMAssertionDeclareUserActivity(
+            "LGX Server is streaming" as CFString,
+            kIOPMUserActiveRemote,
+            &wake)
+        if wakeStatus == kIOReturnSuccess {
+            wakeAssertion = wake
+        } else {
+            log("lgx-launcher: cannot wake display (\(wakeStatus))")
+        }
         var id: IOPMAssertionID = 0
         let status = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
@@ -54,6 +71,10 @@ func setDisplayAwake(_ on: Bool) {
         }
     } else {
         IOPMAssertionRelease(sleepAssertion)
+        if wakeAssertion != 0 {
+            IOPMAssertionRelease(wakeAssertion)
+            wakeAssertion = 0
+        }
         displayAwake = false
         log("lgx-launcher: display sleep allowed again")
     }

@@ -891,3 +891,16 @@ driver. The server needs libva headers for the helper.
     coloured fringes after encoding, especially in screenshots. The fix is
     grayscale antialiasing in the guest, not a colour-matrix change in the
     Vulkan shader. HDR is unsupported end to end.
+23. A clamshelled MacBook, or a display that already fell asleep, has no
+    entries in `SCShareableContent.displays`; `lgx-vtenc` then fails with
+    "no displays available" and the session ends immediately. The launcher
+    declares remote user activity (`IOPMAssertionDeclareUserActivity` with
+    `kIOPMUserActiveRemote`) when a session starts, because
+    `PreventUserIdleDisplaySleep` keeps an awake display on but does not power
+    a sleeping one back on. `lgx-vtenc` retries for five seconds so the wake
+    can land after the session's first capture attempt. Do not remove either;
+    without them the client reconnect loop spins on a sleeping display. If no
+    display becomes available at all, the helper gives up after five seconds
+    and the session ends. Verified on a clamshelled MacBook: after
+    `pmset displaysleepnow` and a client reconnect the built-in display woke
+    and capture started.

@@ -694,7 +694,24 @@ if selfTest {
 
 Task {
     do {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        if !listOnly {
+            // The launcher wakes a sleeping display when a session starts
+            // (IOPMAssertionDeclareUserActivity), but that is asynchronous:
+            // ScreenCaptureKit may report no displays for the first few tries.
+            // If no display appears at all this gives up after five seconds.
+            var waited = 0
+            while content.displays.isEmpty && waited < 50 {
+                if waited == 0 {
+                    FileHandle.standardError.write(
+                        ansi("lgx-vtenc: no display yet, waiting for it to wake\n"))
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+                content = try await SCShareableContent.excludingDesktopWindows(
+                    false, onScreenWindowsOnly: true)
+                waited += 1
+            }
+        }
         if listOnly {
             for d in content.displays {
                 print("display \(d.displayID): \(d.width)x\(d.height)")

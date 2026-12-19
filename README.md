@@ -186,6 +186,12 @@ The LaunchAgent's command-line arguments override the file. `--rotate`
 generates a new token and mirrors it into the LaunchAgent; the client must be
 re-paired or its profile token updated afterwards.
 
+On a MacBook, ScreenCaptureKit only lists a display while one is active. A
+sleeping display, including the built-in one with the lid closed, is woken by
+the launcher when a client connects; if no display becomes available, the
+helper retries for five seconds and the session ends with
+`no displays available`.
+
 ### Client
 
 On a different machine, pair once and then connect:
