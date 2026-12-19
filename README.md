@@ -1,172 +1,242 @@
 # lgx
 
-Low-latency HEVC remote desktop over a LAN.
+lgx is a low-latency HEVC remote desktop for a LAN. It captures a macOS desktop
+with ScreenCaptureKit, encodes it with VideoToolbox, and streams it over QUIC to
+a cross-platform client.
 
-- **Server:** Linux/Wayland (wlroots + VAAPI) or macOS (ScreenCaptureKit +
-  VideoToolbox).
-- **Client:** Linux/Wayland (Vulkan, NVDEC/CUDA or VAAPI).
-
-The server and the client can run on the same machine or on different machines
-on a LAN. The transport is TCP and always encrypted; there is no discovery.
+- **Server:** `lgx-server-macos` — macOS 14.2 or newer, ScreenCaptureKit and
+  VideoToolbox.
+- **Clients:** Linux, macOS and Windows — SDL3, Vulkan, hardware HEVC decode.
+- **Transport:** QUIC over UDP only. There is no TCP fallback, no raw-UDP video
+  path and no server discovery.
 
 ```
-Linux server:  wlr-screencopy -> GBM dma-buf -> VPP RGB->NV12 -> VAAPI HEVC -> secure TCP
-macOS server:  ScreenCaptureKit -> VideoToolbox HEVC -> secure TCP
-client:        secure TCP -> libavcodec HEVC -> NV12 -> Vulkan -> swapchain
+macOS server                          client
+ScreenCaptureKit                      decoder
+  -> VideoToolbox HEVC       QUIC       -> Vulkan Video / CUDA / VAAPI /
+  -> QUIC streams + datagrams  ----->      VideoToolbox / D3D11VA / software
+                                        -> Vulkan swapchain
 ```
 
-There is no FFmpeg subprocess and no shared-memory transport. The client keeps
-only the newest decoded frame, so a slow window never builds a queue.
+## How it works
 
-## Features
+One QUIC connection on UDP 5902 carries the video/control session. A
+bidirectional QUIC stream carries authentication, input, cursor and clipboard
+messages inside the token-authenticated AES-256-GCM record layer; HEVC access
+units travel as QUIC application datagrams on the same connection. Audio uses a
+separate QUIC connection on UDP 5903, and pairing uses a temporary QUIC listener
+on UDP 5904.
 
-- HEVC Main profile, 8-bit 4:2:0, full-range BT.709.
-- **Linux server:** the encoder is chosen from the capture GPU: NVENC on
-  NVIDIA, VAAPI on Intel and AMD (VDENC/`low_power` only where the driver
-  exposes `VAEntrypointEncSliceLP`). Intel keeps the zero-copy VPP RGB->NV12
-  path; other drivers use the GL or CPU conversion path. Capture is
-  `wlr-screencopy` on wlroots compositors and the desktop portal on KDE
-  Plasma, GNOME and other Wayland desktops.
-- **macOS server:** ScreenCaptureKit capture and VideoToolbox HEVC, including
-  120 Hz displays, adaptive bitrate, system audio capture, native clipboard,
-  CGEvent input, cursor shapes, media keys and display-synced smooth scrolling.
-- **Client:** Vulkan presentation with letterboxing; the decoder is chosen
-  from the machine's real capabilities (Vulkan Video, CUDA/NVDEC, VAAPI,
-  software) and matched to the renderer's DRM node, so the zero-copy dma-buf
-  path is used when the decoder and renderer share a driver. `--decoder`
-  overrides it.
-- Geometry, refresh rate and bitrate follow the selected output. `--fps` is
-  only an override.
-- A new client waits for an IDR; delayed packets from a previous client are
-  never delivered.
-- Per-client tokens and AES-256-GCM transport on the Linux server; a single
-  configured token on the macOS server. Pairing is server-initiated.
-- Input through `uinput` on Linux and CGEvent on macOS; absolute pointer,
-  gamepads (Linux server), rich-text clipboard, and a locally drawn pointer
-  with the guest's cursor shape on macOS.
-- Native PipeWire audio on Linux and a Core Audio process tap on macOS;
-  float32 capture converted once to 48 kHz s16le stereo with TPDF dither.
-- Profiles, per-profile overrides, automatic reconnect, and window title
-  `lgx — <profile>`. FPS/bandwidth diagnostics behind `LGX_DEBUG_FPS`.
+QUIC TLS uses an ephemeral self-signed server certificate that clients do not
+pin. The token, or the one-time pairing code, is the PSK of an X25519/HKDF-SHA256
+handshake inside the QUIC stream; that handshake and the AES-256-GCM record layer
+provide identity and message authentication. The token is never sent before the
+handshake and never appears in plaintext.
+
+Video is sent as fragmented QUIC datagrams. QUIC encrypts and authenticates
+them; there is no per-datagram AES key and no NACK repair. If a fragment is
+lost, the client drops the frame, requests an IDR over the control stream, and
+resynchronizes on the next complete keyframe. The server never falls back to a
+stream for video.
+
+The macOS server is change-driven: ScreenCaptureKit produces frames only when
+the desktop changes, so an idle desktop sends no video. Geometry, refresh rate
+and bitrate follow the server. The client presents only the newest decoded
+frame; the pre-decode queue evicts old frames instead of building latency.
+Decoding happens in-process; there is no FFmpeg subprocess and no shared-memory
+transport.
 
 ## Requirements
 
-### Client (Linux)
+### macOS server
 
-Wayland, SDL3, a Vulkan 1.3 driver (`vulkan-icd-loader` plus NVIDIA/Mesa),
-FFmpeg libavcodec/libavutil headers at build time, `libxkbcommon`,
-`wl-clipboard`, PipeWire (the native `pipewire` client library), and Qt6
-Widgets for the separate reconnect window. On NVIDIA the runtime driver
-provides NVDEC/CUDA; on Intel and AMD VAAPI is used. `lgx-caps` prints what the
-machine can actually decode, encode and import, and both binaries use the same
-probe instead of guessing from the GPU name.
+- macOS 14.2 or newer.
+- Xcode Command Line Tools (`clang`, `swiftc`) and a stable Rust toolchain.
+- Screen Recording, Accessibility and System Audio Recording permissions.
+- For a server you intend to keep using, a stable code-signing identity. TCC
+  grants are bound to the code signature; ad-hoc rebuilds change it and reset
+  permissions. See [scripts/sign-and-install.sh](scripts/sign-and-install.sh)
+  for the signing and LaunchAgent workflow.
 
-### Linux server (Wayland)
+### Linux client
 
-A Wayland session: wlroots (Hyprland, Sway, ...) for the direct
-`wlr-screencopy` path, or KDE Plasma / GNOME / any desktop that implements
-`org.freedesktop.portal.ScreenCast`. On Intel and AMD the server needs VAAPI
-with HEVC encode (VPP is used when present); on NVIDIA it needs NVENC. FFmpeg
-and libva are needed for the encoder helpers, plus `wl-clipboard` and
-PipeWire.
+- A Wayland session and a Vulkan 1.3 driver (Mesa or NVIDIA).
+- SDL3, FFmpeg development files (`libavcodec`, `libavutil`), PipeWire, the
+  native PipeWire client library, `libxkbcommon`, `wl-clipboard`, FreeType and
+  fontconfig.
+- Qt6 Widgets to build the separate reconnect and resize dialogs. The client
+  binary itself does not link Qt.
+- On Arch the complete dependency list is in
+  [packaging/lgx-client/PKGBUILD](packaging/lgx-client/PKGBUILD).
+
+### macOS client
+
+- macOS 13 or newer.
+- Xcode Command Line Tools, Rust, SDL3 and FFmpeg development files, and a
+  Vulkan runtime: MoltenVK plus the Vulkan loader. With Homebrew:
+
+  ```bash
+  brew install sdl3 ffmpeg pkg-config molten-vk vulkan-loader
+  ```
+
+### Windows client
+
+- Windows 10 or 11.
+- Rust with the `x86_64-pc-windows-gnu` target, mingw-w64, SDL3, FFmpeg
+  development files and the GPU's Vulkan driver (including `vulkan-1.dll`).
+  MSYS2 packages `mingw-w64-x86_64-SDL3` and `mingw-w64-x86_64-ffmpeg` work
+  from a native MSYS2 shell.
+
+## Build and install
+
+### Arch Linux client package
+
+The repository builds the Arch package with:
+
+```bash
+./packaging/build.sh
+sudo pacman -U ./lgx-client-<version>-<pkgrel>-x86_64.pkg.tar.zst
+```
+
+`packaging/build.sh` archives the committed tree, refuses a dirty working tree,
+builds the package under `packaging/lgx-client`, and writes the finished
+`*.pkg.tar.zst` to the repository root. The package contains `lgx-client`, the
+Qt reconnect/resize helpers, the desktop entry and icons. Bump `pkgrel` before a
+rebuild that should replace an installed package.
+
+### Linux client from source
+
+```bash
+cargo build --release -p lgx-client
+g++ -std=c++17 -O2 -fPIC helper/lgx-reconnect-qt.cpp \
+  -o target/release/lgx-reconnect-qt $(pkg-config --cflags --libs Qt6Widgets)
+g++ -std=c++17 -O2 -fPIC helper/lgx-resize-qt.cpp \
+  -o target/release/lgx-resize-qt $(pkg-config --cflags --libs Qt6Widgets)
+```
+
+The build compiles `crates/lgx-client/src/dec_shim.c` against the installed
+FFmpeg headers (via `build.rs`). Run `target/release/lgx-client` from that
+directory so it finds the two helpers, or install it and both helpers into a
+directory on `PATH`. The Qt helpers are only used for the reconnect and
+display-change dialogs; the main client does not link Qt.
 
 ### macOS server
 
-macOS 14.2 or newer, Xcode Command Line Tools (`clang` and `swiftc`), the Rust
-toolchain, and a stable code-signing identity if TCC grants must survive
-rebuilds. The app needs Screen Recording, Accessibility and System Audio
-Recording permissions. See `scripts/build-macos-app.sh` and
-`scripts/sign-and-install.sh`.
-
-The macOS server is a background app launched by a LaunchAgent; there is no
-macOS client in this repository.
-
-## Build
-
-### Linux (client and Linux server)
-
 ```bash
-cargo build --release
-gcc -O2 -o lgx-vaenc helper/lgx-vaenc.c -lavcodec -lavutil -lva -lva-drm
-gcc -O2 -o lgx-uinput helper/lgx-uinput.c
+./scripts/build-macos-app.sh                    # ad-hoc app in /Applications
+./scripts/sign-and-install.sh                   # build, sign, install, restart
+./scripts/build-dmg.sh [OUT.dmg]                # optional drag-to-Applications DMG
 ```
 
-The client build compiles `crates/lgx-client/src/dec_shim.c` against the
-installed FFmpeg headers (see `build.rs`). On Arch the build dependencies
-include `ffmpeg`, `sdl3`, `vulkan-icd-loader`, `libxkbcommon`, `pipewire`,
-`qt6-base` and the GPU's Vulkan driver.
+`build-macos-app.sh [APP_PATH]` builds `lgx-server-bin` and all helpers
+(`lgx-vtenc`, `lgx-cginput`, `lgx-macos-audio`, `lgx-macos-cursor`, `lgx-pb`,
+`lgx-launcher`) and assembles `LGX Server.app`. With `LGX_SIGN_ID` set it signs
+with that stable identity; otherwise it ad-hoc signs. `sign-and-install.sh`
+uses a stable identity by default, verifies the bundle, installs it and
+restarts an existing LaunchAgent. Run the signing scripts from a Terminal in
+the logged-in GUI session so the login keychain is available. The app must stay
+owned by the login user; do not build or install it with sudo.
 
-The Linux server looks for the encoder helper at `/usr/lib/lgx/lgx-vaenc`.
-From a source tree set `LGX_VAENC=$PWD/lgx-vaenc`.
+The app icon source is `assets/AppIcon.icon`; `scripts/compile-macos-icon.sh`
+regenerates `assets/Assets.car` and `assets/lgx.icns` with `actool`.
 
-### macOS server
-
-```bash
-./scripts/build-macos-app.sh                 # /Applications/LGX Server.app
-./scripts/build-macos-app.sh /tmp/lgx.app    # elsewhere
-./scripts/sign-and-install.sh                # build, sign, install, restart
-./scripts/build-dmg.sh                       # drag-to-Applications DMG
-```
-
-`build-macos-app.sh` builds the Rust server and the Swift/C helpers
-(`lgx-vtenc`, `lgx-launcher`, `lgx-macos-audio`, `lgx-pb`, `lgx-cginput`,
-`lgx-macos-cursor`), signs every executable in the bundle and the bundle
-itself. `codesign` needs an unlocked login keychain, so run the signing scripts
-from the logged-in GUI session, not from a bare SSH shell. The app must remain
-owned by the login user; `build-macos-app.sh` replaces it without sudo.
-
-The app icon is a Liquid Glass `.icon` source at `assets/AppIcon.icon` with
-light, dark and tinted appearances. `assets/make-macos-icon.py` renders its
-layers; `scripts/compile-macos-icon.sh` compiles it to `assets/Assets.car` and
-`assets/lgx.icns` with `actool` (Xcode, or the clean-room `actool` from
-`https://github.com/viraptor/actool`). The app copies both and sets
-`CFBundleIconName=AppIcon`; the `.icns` is only the pre-macOS 26 fallback.
-
-## Packaging
+### macOS client
 
 ```bash
-./packaging/build.sh                # both Arch packages
-./packaging/build.sh lgx-client     # a single package
+./scripts/build-macos-client.sh                 # /Applications/LGX Client.app
+./scripts/build-macos-client.sh /tmp/lgx.app    # elsewhere
 ```
 
-`build.sh` archives the committed tree as `packaging/lgx-<version>.tar.gz`
-(it refuses to package a dirty working tree), builds the PKGBUILDs under
-`packaging/`, and leaves the finished `*.pkg.tar.zst` files in the project
-root. makepkg's `src`/`pkg` work trees go to `target/pkgbuild`, so `packaging/`
-only ever holds PKGBUILDs, unit files and the desktop entry. Bump `pkgrel` in
-the PKGBUILD before a rebuild meant to replace an installed package; the
-script stops instead of producing a version older than the one pacman has.
-
-## Quick start over a LAN
-
-The client never discovers a server. Run the server, pair once, then start the
-client with the profile that pairing wrote.
-
-### Linux server
-
-Start it inside the graphical session, bound to the LAN interface:
+The script builds the Rust client and the Swift helpers (`lgx-pb`,
+`lgx-reconnect-macos`, `lgx-resize-macos`), copies SDL3 and FFmpeg dylibs into
+the bundle, rewrites their install names and signs the bundle. It expects
+Homebrew SDL3/FFmpeg; MoltenVK and the Vulkan loader remain system
+dependencies. Launch the bundled executable with a profile name:
 
 ```bash
-lgx-server --listen 192.168.1.50:5902 --bitrate 40000000
-# --fps N            override the detected refresh rate
-# --async-depth N    1 = lowest latency, 2 = default throughput
-# --no-low-power      disable Intel VDENC
-# --output NAME       pick an output (hyprctl monitors)
-# --capture BACKEND   auto (default), wlr or portal
-# --drm-node PATH     pin the render node (otherwise auto-detected)
-# --no-audio          disable the audio stream
+"/Applications/LGX Client.app/Contents/MacOS/lgx-client" macbook
 ```
 
-The shipped service reads `~/.config/lgx/server.conf` and binds the IPv4
-address of `network.interface`; nothing binds `0.0.0.0`.
+### Windows client
 
-### macOS server
+```bash
+rustup target add x86_64-pc-windows-gnu
+./scripts/build-windows-client.sh
+```
 
-Build and install the app as described above. The LaunchAgent
-`~/Library/LaunchAgents/dev.b612s.lgx.server.plist` starts
-`Contents/MacOS/lgx-launcher` at login with the listen/token arguments; edit
-those arguments with `PlistBuddy` or reinstall with new ones. Its persistent
-settings live in `~/.config/lgx/macos.conf`. A typical LAN setup:
+The script builds `lgx-client.exe`, `lgx-pb.exe`, `lgx-reconnect.exe` and
+`lgx-resize.exe`, collects SDL3/FFmpeg/Vulkan runtime DLLs it finds, and writes
+`target/windows-client/` plus `target/lgx-client-windows.zip` when `zip` is
+available. When cross-compiling from Linux, point `LGX_FFMPEG_DIR` and
+`LGX_SDL3_DIR` at Windows builds of FFmpeg and SDL3; `LGX_CC` and `LGX_AR`
+override the mingw-w64 tools. Run it with:
+
+```powershell
+lgx-client.exe macbook
+```
+
+## Running the server
+
+The installed app is `LGX Server.app`. Its `lgx-launcher` checks Screen
+Recording and Accessibility, then runs `lgx-server-bin` as its child. The
+LaunchAgent should execute the launcher, not `lgx-server-bin` directly, so TCC
+attributes permissions to the app.
+
+A typical `~/Library/LaunchAgents/dev.b612s.lgx.server.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.b612s.lgx.server</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/LGX Server.app/Contents/MacOS/lgx-launcher</string>
+        <string>--listen</string>
+        <string>192.168.1.50:5902</string>
+        <string>--bitrate</string>
+        <string>50000000</string>
+        <string>--vt-quality</string>
+        <string>0.7</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>StandardOutPath</key><string>/tmp/lgx-server.log</string>
+    <key>StandardErrorPath</key><string>/tmp/lgx-server.log</string>
+</dict>
+</plist>
+```
+
+Restart it after editing:
+
+```bash
+launchctl bootout "gui/$(id -u)/dev.b612s.lgx.server" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.b612s.lgx.server.plist
+```
+
+`sign-and-install.sh` repoints an existing LaunchAgent and restarts it. If you
+are installing the app for the first time, create the plist once and bootstrap
+it as above.
+
+### Permissions
+
+The launcher checks Screen Recording and Accessibility and shows a window with
+the missing permissions. System Audio Recording is requested by macOS when the
+first audio client connects. All three grants belong to `LGX Server.app` and
+must survive rebuilds: use a stable code-signing identity for every server
+build. A rebuild with a different signature resets them.
+
+If the Mac's display is asleep or the lid is closed when a client connects, the
+launcher wakes the display for the session. ScreenCaptureKit only lists active
+displays; if none becomes available, `lgx-vtenc` retries for five seconds before
+the session fails.
+
+### Server settings
+
+Persistent server settings live in `~/.config/lgx/macos.conf`:
 
 ```ini
 [network]
@@ -176,78 +246,76 @@ pair_port = 5904
 
 [video]
 fps = 120
-bitrate = 80000000
+bitrate = 50000000
 display = 0
 wheel_invert = true
 adaptive = true
 ```
 
-The LaunchAgent's command-line arguments override the file. `--rotate`
-generates a new token and mirrors it into the LaunchAgent; the client must be
-re-paired or its profile token updated afterwards.
+Command-line flags override the file. The token lives in this file, not in the
+LaunchAgent. `--rotate` writes a new token and removes a legacy `--token` from
+the LaunchAgent; restart the server and re-pair clients after rotating.
+`--pair` uses the configured token, so run `--rotate` first if no token exists.
 
-On a MacBook, ScreenCaptureKit only lists a display while one is active. A
-sleeping display, including the built-in one with the lid closed, is woken by
-the launcher when a client connects; if no display becomes available, the
-helper retries for five seconds and the session ends with
-`no displays available`.
+Common server flags:
 
-### Client
+```text
+--listen ADDR              bind address (default 0.0.0.0:5902)
+--fps N                    cap the capture frame rate (default: follow display)
+--bitrate BPS              target bitrate (default 20000000)
+--display N                ScreenCaptureKit display id
+--vt-quality Q             constant quality 0..1; 0 uses the bitrate target
+--vt-max-delay N           VideoToolbox MaxFrameDelayCount
+--vt-keyframe-interval S   periodic keyframe interval
+--no-vt-speed-over-quality disable VideoToolbox's speed hint
+--wheel-invert/--no-wheel-invert
+--adaptive/--no-adaptive
+--audio/--no-audio         enable/disable system audio capture
+--audio-listen ADDR        audio QUIC port (default 5903)
+--helper/--input-helper/--audio-helper/--pb-helper PATH
+--pair --pair-name NAME [--pair-port N]
+--rotate
+```
 
-On a different machine, pair once and then connect:
+Video is single-client: the server serves one authenticated video/control
+session at a time. Audio is also single-client, but a new audio client replaces
+the previous audio session, which also releases a stale QUIC connection left by
+a client that exited without closing it.
+
+## Client profiles and pairing
+
+Pairing is explicit and server-initiated. On the Mac, run the server binary's
+pairing mode:
+
+```bash
+"/Applications/LGX Server.app/Contents/MacOS/lgx-server-bin" \
+  --pair --pair-name macbook
+```
+
+It prints a one-time code and waits up to three minutes for one client (after
+five failed attempts it stops). On the client:
 
 ```bash
 lgx-client macbook --pair 192.168.1.50:5904 --pair-code CODE
 lgx-client macbook
 ```
 
-`lgx-client --list` prints profiles without tokens;
-`lgx-client --check macbook` validates the profile. The profile name must match
-the server's `--pair-name` (the default on macOS is `macbook`; on the Linux
-server it is the `--pair-name` passed to `--pair`).
+On macOS the client binary is inside the app bundle
+(`"/Applications/LGX Client.app/Contents/MacOS/lgx-client"`); on Windows use
+`lgx-client.exe`. The default pair port is 5904, and the default pair name is
+`macbook`; the client profile name and the server `--pair-name` must match. If
+the server is bound to `0.0.0.0`, use its LAN address in the client command.
 
-The client reads the geometry from the server's `HELLO` and sizes its window on
-the first run. After a lost session it reconnects with exponential backoff and
-restarts the session (window and audio are re-created). While waiting it shows
-a separate Qt `lgx-reconnect-qt` window in the desktop style with an
-indeterminate progress line and a Cancel button; the SDL/Vulkan client does not
-link Qt. Use `--no-reconnect` for tests.
+Pairing uses the one-time code as the PSK. The long-term token and the current
+video/audio ports are sent inside the authenticated QUIC stream and written to
+the profile. The pairing listener is not an always-on endpoint.
 
-### LAN checklist
+Client profiles live in:
 
-- Use the server's LAN address, not `127.0.0.1`, in the client profile.
-- Allow TCP **5902** (video/control) and **5903** (audio) through the server
-  firewall. With `video.udp` the video datagrams arrive on UDP **5902** as
-  well (the server binds the same port number for both). TCP **5904** is only
-  needed while pairing.
-- The transport is AES-256-GCM; do not expose the ports to untrusted networks.
-  Pairing is a one-shot local admin action, not an always-on endpoint.
-- One client per server. Different servers can be used side by side; the client
-  takes one instance lock per server host.
-- Wired Ethernet is recommended. The default bitrate is 40 Mbit/s; the macOS
-  server's adaptive mode lowers it when frames are dropped and recovers when
-  the link clears. `LGX_DEBUG_FPS=1 lgx-client ...` prints the client's
-  per-second diagnostics.
-- Traffic is dominated by the encoder's rate control. On a 1080p160 desktop
-  that changes every frame (Hyprland with a blurred, animated bar): CBR at
-  40 Mbit/s sends 4.7 MiB/s, VBR 1.3-1.6 MiB/s, and `rc_mode = cqp` with
-  `qp = 22` sends 0.3 MiB/s at 33.7 dB PSNR (VBR at 40 Mbit/s measures
-  34.8 dB). CQP has no bitrate ceiling, so VBR stays the default; use CQP when
-  the link is fast and the traffic matters more than a hard cap.
-- On macOS, `--vt-quality Q` replaces the bitrate target with VideoToolbox's
-  constant quality: 1920x1200 with an active screen cost 14.4 MiB/s at
-  200 Mbit/s and **1.4 MiB/s at quality 0.7**, at the same frame rate. The
-  LaunchAgent runs `--bitrate 50000000 --vt-quality 0.7`.
-- Audio is lossless **FLAC**: 48 kHz stereo would be 187.5 KiB/s as raw PCM,
-  and a desktop stream costs 15-18 KiB/s on the wire (the client prints the
-  wire rate).
+- Linux/macOS: `~/.config/lgx/client.conf`
+- Windows: `%APPDATA%\lgx\client.conf`
 
-## Configuration
-
-### Client
-
-`~/.config/lgx/client.conf` contains shared `[video]`, `[audio]` and `[input]`
-sections plus one section per server profile:
+The file is mode `0600` on Unix. Example:
 
 ```ini
 [video]
@@ -256,8 +324,8 @@ height = 1080
 fullscreen = false
 vsync = false
 decoder = auto
-# 0 = present every decoded frame (lowest latency), "auto" = panel refresh.
 present_hz = 0
+# 0 presents every decoded frame (lowest latency); "auto" follows the display.
 
 [audio]
 enabled = true
@@ -276,235 +344,246 @@ video_port = 5902
 audio_port = 5903
 pair_port = 5904
 token = <token>
-# Optional overrides of the shared sections, only for this profile.
+# Optional per-profile overrides of shared settings:
 vsync = true
 mute_unfocused = false
-clipboard = false
 ```
 
-`lgx-client macbook` selects the `[macbook]` section; the section name is also
-the public client ID. `[video]`, `[audio]` and `[input]` are shared; each
-profile has `server`, `video_port`, `audio_port`, `pair_port` and `token`, and
-may override any shared setting. An override in the profile section wins over
-the global section, and command-line flags still win over both. A profile can
-use the bare key (`vsync`), the section-qualified key (`video.vsync`), or the
-field name used inside the global section (`enabled` for `[audio] enabled`).
-The file contains tokens and is `0600`. The ports are explicit; there is no
-discovery.
+`[video]`, `[audio]` and `[input]` are shared sections. Every profile has
+`server`, `video_port`, `audio_port`, `pair_port` and `token`, and may override
+any shared setting. A profile override wins over the shared section; command
+line flags win over both. Profile names are 1–64 characters of `A-Z`, `a-z`,
+`0-9`, `-`, `_` or `.` and may not be a reserved section name. `server` may
+include an explicit port; that port wins over `video_port`. `[audio] connect`
+is an optional audio-address override. There is no LAN discovery; clients
+connect exactly to the configured host and ports.
 
-- `mute_unfocused = true` discards received audio and emits silence while the
-  client window is unfocused; the native PipeWire stream stays active.
-- `[input] gamepads = false` (or `--no-gamepads`) skips gamepad forwarding.
-- `clipboard = false` disables sync; `clipboard_rich = false` sends only plain
-  text; `clipboard_max_bytes` limits both directions (`0` = unlimited).
-- `[input] cursor_grab = true` confines the pointer to the window (SDL mouse
-  grab) and keeps the original absolute motion. `Ctrl+Alt+Shift+G` toggles only
-  the confinement; `cursor_grab = false` starts unconfined.
-- `[audio] connect` is an optional audio-address override; normally omit it
-  and use `server:audio_port`.
+Useful checks:
 
-### Linux server
-
-`~/.config/lgx/server.conf`:
-
-```ini
-[network]
-interface = enp10s0
-video_port = 5902
-audio_port = 5903
-pair_port = 5904
-
-[video]
-fps = auto
-bitrate = 40000000
-output =
-low_power = true
-async_depth = 2
-vpp = true
-
-[audio]
-enabled = true
-
-[input]
-enabled = true
+```bash
+lgx-client --list            # profiles and whether a token is present
+lgx-client --check macbook   # validate one profile, never print the token
 ```
 
-`interface` is the Linux interface to bind (find it with `ip -br addr`). All
-listeners bind only that interface's IPv4 address. Command-line flags override
-the file for the current run. Missing files are created with defaults.
+Only one client instance may run for a given server host; the client takes a
+per-host instance lock. Different servers can be used side by side. The window
+title is `lgx — <profile>`.
 
-### macOS server
+The client reconnects with exponential backoff after a lost session and
+restarts itself (window and audio are created again). While waiting it shows a
+separate helper dialog with an indeterminate progress line and Cancel:
+`lgx-reconnect-qt` on Linux, `lgx-reconnect-macos` on macOS, and
+`lgx-reconnect.exe` on Windows. Use `--no-reconnect` for tests.
 
-`~/.config/lgx/macos.conf`:
+## Client hotkeys and headless use
 
-```ini
-[network]
-listen = 192.168.1.50:5902
-token = <64 hex characters>
-pair_port = 5904
+| Keys | Action |
+|---|---|
+| `Ctrl+Shift+Alt+F` | Toggle fullscreen |
+| `Ctrl+Shift+Alt+M` | Toggle background audio for this run (runtime only) |
+| `Ctrl+Shift+Alt+G` | Release/recapture the pointer |
+| `Ctrl+Shift+Alt+S` | Show the live statistics card for five seconds |
+| `Ctrl+Shift+Alt+Q` | Quit |
 
-[video]
-fps = 120
-bitrate = 80000000
-display = 0
-wheel_invert = true
-adaptive = true
+The hotkeys are swallowed and are not sent to the guest. Audio, pointer and
+fullscreen toggles show an OSD card; the statistics card is also available when
+`LGX_STATS_OSD=1` is set. F9–F12 are ordinary guest keys. The OSD uses FreeType
+and fontconfig on Linux, and a system font with `fontdue` on macOS and Windows.
+
+The client can run without a window for testing or benchmarking:
+
+```bash
+lgx-client macbook --no-window --bench 10 --decoder software
+lgx-client macbook --no-window --frames 300 --screenshot frame.ppm
 ```
 
-The file survives rebuilds and keeps the token out of the LaunchAgent.
-Command-line flags override it. `--rotate` writes a new token here and into
-`~/Library/LaunchAgents/dev.b612s.lgx.server.plist`; restart the server after
-rotating. The macOS server has one token and one client; it has no per-client
-registry, `--list` or `--revoke`.
+`--bench SECONDS` prints per-second throughput and the capture-to-present
+latency; `--frames N` stops after N decoded frames; `--screenshot FILE` writes
+the next decoded frame; `--no-window` skips SDL window creation. These modes
+still decode in-process and use the audio path unless disabled.
+
+Other useful client flags:
+
+```text
+--connect HOST:PORT          override the profile server
+--token TOKEN                override the profile token
+--client-id ID               public client id (default: profile name)
+--decoder auto|vulkan|cuda|vaapi|videotoolbox|d3d11|software
+--size WxH, --fullscreen, --windowed, --vsync/--no-vsync, --present-hz N
+--audio/--no-audio, --audio-connect ADDR, --mute-unfocused/--no-mute-unfocused
+--gamepads/--no-gamepads, --cursor-grab/--no-cursor-grab
+--no-clipboard, --no-rich-clipboard, --clipboard-max-bytes N
+--no-reconnect
+--no-window, --bench SECONDS, --frames N, --screenshot FILE
+--pair HOST:PAIRPORT --pair-code CODE
+```
 
 ## Audio
 
-Linux: audio is captured from the default sink monitor by a native PipeWire
-capture stream (`stream.capture.sink = true`) in float32, the graph's native
-format, so PipeWire does no conversion on capture. The server performs the
-single float32 to s16le step itself with TPDF dither, which turns quantization
-into noise instead of low-level distortion; the wire format stays 48 kHz s16le
-stereo and the client plays it through a native PipeWire playback stream. The
-client counts playback underruns and prints them in its five-second audio
-statistics.
+The macOS server captures the system mix with a Core Audio process tap. The
+helper converts the float mix once to 48 kHz stereo s16le with TPDF dither and
+paces silence while no application is playing, so the client receives a
+continuous stream. Local playback is muted while the tap is being read. When a
+mixer such as FineTune is running, the helper captures the mixer output plus
+the system sound daemon and uses a separate mute-only tap to avoid doubling
+audio locally.
 
-macOS: `lgx-macos-audio` captures the system audio mix with a Core Audio
-process tap in float32 and paces silence itself, so the client gets a
-continuous stream. The app needs the **System Audio Recording** permission.
-Local playback is muted while streaming, matching the Linux server.
+The app needs **System Audio Recording** permission. If it is missing, the tap
+delivers no callbacks, local playback stays audible, and the server log reports
+`the tap has not delivered a single callback; check System Audio Recording
+permission`. Grant the permission in System Settings → Privacy & Security →
+Screen & System Audio Recording, then reconnect the client.
 
-`[audio] mute_unfocused` intentionally discards audio while the client window
-is unfocused, on both server backends.
+Streams are sent as 48 kHz stereo s16le in `LGXA` records, or as one
+self-contained FLAC frame per chunk in `LGXF` records when the client opts in.
+`[audio] mute_unfocused = true` discards received audio and emits silence while
+the window is unfocused; the network stream continues to drain. Playback is
+PipeWire on Linux and SDL3 (Core Audio/WASAPI) on macOS and Windows. The client
+reports audio elapsed and underruns in its periodic statistics.
 
-## Pairing and clients
+## Input, cursor and clipboard
 
-Pairing is explicit: the server prints a one-time code, the client enters it,
-and the token plus the current video/audio ports arrive inside the
-code-authenticated X25519/AES-GCM channel and are written to the profile.
+Input is injected on the Mac with CGEvent. The mouse pointer is drawn locally by
+each client for low latency; the server sends the current cursor shape
+(`CURSOR_IMAGE`) so the local pointer shows arrow, resize, move, wait and other
+shapes. The server does not composite the pointer into the video.
 
-Linux server:
+The macOS server delivers function keys to the focused app, maps media keys
+through `NX_SYSDEFINED`, and handles back/forward side buttons with the same
+app-aware mapping used by Mac Mouse Fix (a navigation swipe in Safari/Finder and
+most Apple apps, menu shortcuts where needed, raw buttons 3/4 elsewhere).
+Smooth scrolling is sent as display-synced pixel events.
 
-```bash
-lgx-server --pair --pair-name archlinux
-# prints a one-time code and the client command
-lgx-client archlinux --pair 192.168.1.50:5904 --pair-code CODE
-lgx-client archlinux
-```
+Clients map SDL HID scancodes to evdev codes with the same table, so keyboard
+and mouse packets are identical on all platforms. The Linux client also sends
+`KEYMAP`/`MODS`; the current macOS server ignores those and derives modifiers
+from the `KEY` stream, so keyboard layouts follow the server's physical-key
+mapping. Gamepads are sent as `GAMEPAD` snapshots, but the macOS server does
+not inject virtual gamepads.
 
-The Linux server keeps a per-client registry in `~/.config/lgx/clients`; tokens
-are AES-256-GCM sealed under `~/.config/lgx/master.key` (32 random bytes,
-`0600`). It is single-client by design: while one client is connected, another
-video or audio connection is rejected. The client can hold profiles for several
-servers and run one instance per server.
+Clipboard supports plain text, rich text (`text/html` plus a plain fallback),
+and one regular file up to 16 MiB in each direction. Linux uses
+`wl-clipboard-rs`; macOS uses the `lgx-pb` NSPasteboard helper; Windows uses
+`lgx-pb.exe` with `CF_HTML` and `CF_HDROP`. Multiple files and directories are
+left untouched rather than converted to text. There are no clipboard hotkeys
+and no automatic paste injection.
 
-```bash
-lgx-server --list
-lgx-server --revoke archlinux      # remove the paired client
-lgx-server --rotate archlinux      # new token; update client.conf
-```
+## Network and security
 
-The running server reloads the registry every second and closes a revoked
-client's stream immediately. Back up `master.key` with the registry: losing it
-requires pairing every client again.
-
-macOS server:
-
-```bash
-"/Applications/LGX Server.app/Contents/MacOS/lgx-server-bin" \
-  --pair --pair-name macbook
-lgx-client macbook --pair 192.168.1.50:5904 --pair-code CODE
-```
-
-The pairing binary only needs the configured token and pair port; it does not
-capture the screen, so running it from a terminal is fine.
-
-It has one token, configured in `macos.conf` and mirrored into the LaunchAgent.
-`--rotate` replaces it; re-pair the client (or update `[macbook] token`) after a
-rotation. There is no per-client registry to list or revoke.
-
-All video, input, clipboard and audio data is inside AES-256-GCM records; the
-token is the PSK and is never transmitted in plaintext. Keep client profiles
-and the server's `master.key`/`macos.conf` mode `0600`.
-
-## Input, cursor and scrolling
-
-Linux server: input goes through the root `lgx-uinput` helper (uinput devices)
-over `/run/lgx-input.sock`; the compositor cursor is composited into the
-captured frame, and the client hides its host cursor while focused so exactly
-one cursor is visible.
-
-macOS server: input is injected with CGEvent. The pointer is drawn locally by
-the client for latency, and the server sends the current cursor shape
-(`CURSOR_IMAGE`: arrow, resize, move, wait, ...) so the local pointer shows the
-right cursor. Function keys are delivered to the focused app, media keys use
-`NX_SYSDEFINED`, back/forward side buttons follow Mac Mouse Fix's mapping
-(navigation swipe in Safari/Finder and most Apple apps, the app's menu
-shortcut where needed, raw buttons 3/4 elsewhere), and smooth scrolling is
-generated as a display-synced pixel-event gesture.
-
-Clipboard is rich text only (`text/html` plus a plain fallback), event-driven
-in both directions. Files and directories are not synchronized; there are no
-clipboard hotkeys and no paste injection.
-
-## Hotkeys
-
-| key | action |
+| UDP port | Purpose |
 |---|---|
-| Ctrl+Shift+Alt+F | toggle fullscreen (never forwarded, OSD) |
-| Ctrl+Shift+Alt+M | toggle background audio for this run (OSD) |
-| Ctrl+Alt+Shift+G | release/recapture the pointer (OSD) |
-| Ctrl+Alt+Shift+Q | quit |
+| 5902 | QUIC control stream and HEVC video datagrams |
+| 5903 | QUIC audio stream |
+| 5904 | temporary QUIC pairing listener |
 
-Audio, pointer capture and fullscreen toggles each show the top-center OSD card
-for 1.6 s. F9/F10/F11/F12 are ordinary guest keys. Gamepads are forwarded by
-the Linux server only; the macOS server does not create virtual gamepads.
+There are no TCP ports and no discovery or relay. Both ends need a direct UDP
+path to the configured ports. Allow UDP 5902 and 5903 on the server firewall;
+UDP 5904 is needed only while pairing. Use the server's LAN address, not
+`127.0.0.1`, in client profiles. If the server is still an older TCP build, or
+UDP is blocked, the client's QUIC handshake fails after ten seconds with a
+timeout error instead of hanging.
+
+Control, input, clipboard and audio messages travel inside the
+token-authenticated AES-256-GCM record layer on QUIC streams. Video is carried
+in QUIC datagrams protected by QUIC TLS. Keep `client.conf`, `macos.conf` and
+the LaunchAgent readable only by the login user (the config files are mode
+`0600`). Pairing is a one-shot local administrative action; do not expose the
+ports to untrusted networks.
+
+## Troubleshooting
+
+- **Client cannot connect:** confirm the server is a QUIC build (TCP listeners
+  should be gone and UDP 5902/5903 should be open), the profile uses the Mac's
+  LAN address, and the firewall allows UDP. A QUIC handshake with no response
+  now times out after ten seconds.
+- **No video:** check Screen Recording permission for `LGX Server.app`. The
+  launcher shows a missing-permission window; the server log also records the
+  permission state. A sleeping or clamshelled Mac has no available display until
+  the launcher wakes it.
+- **No audio / sound stays on the Mac:** grant System Audio Recording for the
+  app. A working tap mutes local playback while streaming. The server log warns
+  when the tap delivers no callbacks. A new audio connection replaces an older
+  one, so reconnecting the client is enough after a permission change.
+- **Permissions reset after a rebuild:** sign with the same stable identity
+  every time. Ad-hoc signing changes the code requirement TCC uses. Run
+  `scripts/sign-and-install.sh` from a GUI Terminal with the identity's keychain
+  unlocked.
+- **Diagnostics:** `LGX_DEBUG_FPS=1` prints client frame/bandwidth statistics;
+  `LGX_STATS_OSD=1` keeps the on-screen statistics card visible;
+  `LGX_DUMP_BITSTREAM=<path>` writes received Annex-B access units; and
+  `LGX_AV_SYNC=1` enables optional audio-clock video hold (off by default).
+  Server logs go to the LaunchAgent's `StandardOutPath`/`StandardErrorPath`.
 
 ## Limitations
 
-- No macOS client; the client requires Linux/Wayland and Vulkan. The server is
-  Linux/Wayland or macOS.
-- Linux server: wlroots compositors only (`wlr-screencopy`).
-- HEVC only, 8-bit 4:2:0, one output, no HDR.
-- RGB subpixel antialiasing shows coloured fringes after 4:2:0 encoding. Use
-  grayscale antialiasing on the server (GTK3: `gtk-xft-rgba=none`; KDE:
-  Sub-pixel rendering = None). This is a 4:2:0 limitation, not a shader bug.
-- Audio is raw PCM (no Opus), about 187 KiB/s.
-- The Vulkan client imports decoded dma-buf planes directly when the device
-  supports the decoder's DRM modifier, and otherwise downloads NV12 and
-  uploads it. Import needs the decoder and the renderer on the same GPU driver
-  (for example Intel VAAPI + Intel Vulkan); `LGX_VK_DEVICE=<substring>` pins the
-  Vulkan device and `LGX_NO_DMABUF=1` forces the upload path. FFmpeg's CUDA
-  hwcontext cannot export DRM_PRIME, so NVDEC frames always use the upload
-  path.
-- KDE Plasma and GNOME capture goes through
-  `org.freedesktop.portal.ScreenCast`, which hands out shared-memory buffers.
-  They are converted to NV12 on the CPU (parallel over the frame rows), so
-  that path is heavier than the wlroots dma-buf/VPP path: a 3440x1440 KDE
-  desktop reaches about 157 fps on an RTX 4070 SUPER with the conversion
-  taking ~1.3 ms per frame. The portal is damage-driven: an idle desktop
-  produces no frames (a 100 ms timer replays the last frame as an IDR for a
-  newly connected client), and the first capture needs the user to approve
-  the desktop's share dialog; a restore token makes later starts silent.
-- KDE Plasma and GNOME portals are verified end to end: KDE at 3440x1440 with
-  NVENC on NVIDIA and VAAPI on Intel, GNOME in a separate VM (real GDM session,
-  1280x800, capture confirmed; that VM had no hardware encoder). GNOME does not
-  support an embedded cursor, so the portal picks the best advertised cursor
-  mode and tells the client to draw its own pointer (`CURSOR_LOCAL`). Cursor
-  *shape* metadata from the portal is still not implemented.
-- AMD encoding and decoding are implemented through the same VAAPI/GL paths
-  and capability checks, but there was no AMD GPU to verify them on. Intel is
-  tested on the iGPU, NVIDIA on the RTX 4070 SUPER.
-- KMS capture is not supported on the Linux server: without DRM master
-  `GETFB2` returns zero handles, so the compositor keeps the
-  `wlr-screencopy` path.
-- VPP needs a VAAPI driver with video processing (Intel iHD here). Other
-  drivers use the GL fallback automatically.
-- Vulkan shaders are precompiled SPIR-V; regenerate with
-  `glslangValidator -V` after editing GLSL.
-- There is no discovery and no relay: both sides need a direct TCP path to
-  each other's ports.
+- **No Linux server.** The old wlroots/portal capture server, VAAPI/NVENC
+  helpers, uinput input and per-client token registry were removed. Only
+  `lgx-server-macos` is built; Linux remains a supported client platform.
+- **HEVC only.** 8-bit 4:2:0, full-range BT.709, one display, no HDR and no
+  multi-display fan-out.
+- **No TCP and no raw-UDP video.** The only transport is QUIC. The client does
+  not fall back to TCP video or an older protocol.
+- **Audio** is PCM or per-chunk FLAC, 48 kHz stereo; there is no Opus path. The
+  macOS server requires the System Audio Recording permission.
+- **Gamepads** are forwarded by clients but ignored by the macOS server.
+- **Keyboard layouts** are resolved by the server's physical-key mapping; the
+  Linux client's xkb layout is not applied by the current server.
+- **Shortcut inhibition:** the macOS and Windows clients cannot inhibit OS
+  shortcuts such as Cmd+Tab or Alt+Tab. The Linux client uses the Wayland
+  shortcuts inhibitor. Fullscreen and pointer capture still work.
+- **Zero-copy** is Linux-only. Linux can import decoder dma-buf planes into the
+  Vulkan renderer when the decoder and renderer use the same GPU driver; macOS
+  and Windows download frames to CPU NV12. The native Vulkan Video decoder is
+  available on all three platforms, with a CPU readback path on macOS/Windows.
+  Decoder overrides include `LGX_VULKAN_VIDEO=native|ffmpeg`; on Linux,
+  `LGX_NO_DMABUF=1` forces CPU uploads and `LGX_VK_DEVICE=<substring>` pins the
+  Vulkan device.
+- **GPU/runtime:** the macOS client needs MoltenVK and the Vulkan loader; the
+  Windows client needs a Vulkan driver and `vulkan-1.dll`. The Windows build is
+  a portable directory/zip, not an installer.
+- **Pairing:** one client per pairing run, three-minute window, five failed
+  attempts. The server has one configured token and no per-client registry.
+- RGB subpixel antialiasing appears as coloured fringes after 4:2:0 encoding.
+  Use grayscale antialiasing on the server (GTK3 `gtk-xft-rgba=none`; KDE
+  sub-pixel rendering = None).
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `crates/lgx-server-macos` | macOS server: QUIC listener, capture/encode orchestration, audio, input, clipboard |
+| `crates/lgx-client` | cross-platform client: SDL3/Vulkan, decoders, audio, input, clipboard, OSD |
+| `crates/lgx-proto` | wire messages, auth, secure record layer, QUIC video datagram header |
+| `crates/lgx-quic` | QUIC endpoints, blocking stream adapter, datagram send/receive |
+| `crates/lgx-vkvideo` | native Vulkan Video H.265 decoder |
+| `crates/lgx-caps` | Linux decode capability probes |
+| `helper/` | macOS/Windows/Linux helpers: capture encoder, audio tap, input, clipboard, dialogs |
+| `scripts/` | build, sign/install, checks and platform helpers |
+| `packaging/` | Arch Linux PKGBUILD and package build script |
+| `tests/` | integration tests for protocol, secure layer, QUIC, config and sessions |
+| `assets/` | app icon sources and generated icon assets |
+
+The wire protocol is documented in [docs/protocol.md](docs/protocol.md).
+Developer and maintenance rules are in [AGENTS.md](AGENTS.md).
+
+## Development and tests
+
+```bash
+cargo test --workspace
+scripts/check.sh            # clippy, release build and tests on Linux
+scripts/check-container.sh  # the same check inside an Arch container
+```
+
+The workspace includes integration tests for the wire format, the secure record
+layer (using an in-memory test transport), real loopback QUIC connections, client
+configuration and end-to-end session messages. The macOS server and its TCC
+integration require a real Mac for runtime testing.
+
+Packaging uses `packaging/build.sh`, which archives the committed tree and
+refuses uncommitted changes. Bump `pkgrel` in `packaging/lgx-client/PKGBUILD`
+when rebuilding a package that replaces the installed version.
 
 ## License
 
-MIT, except the macOS back/forward handling adapted from Mac Mouse
-Fix; see `THIRD_PARTY_NOTICES.md`.
+MIT. The macOS back/forward input mapping is adapted from Mac Mouse Fix; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

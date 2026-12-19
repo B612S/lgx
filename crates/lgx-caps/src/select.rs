@@ -1,4 +1,4 @@
-//! Selection policy: capability facts in, ordered plan out.
+//! Decode selection policy: capability facts in, ordered plan out.
 //!
 //! The policy is deliberately pure and vendor-name free. The only vendor
 //! knowledge lives in `DrmNode::is_*`, which keys off the kernel driver, and
@@ -7,25 +7,6 @@
 use crate::drm::DrmNode;
 use crate::vaapi::VaCaps;
 use crate::vulkan::VkDeviceInfo;
-
-/// Which encoder helper the server should start for the capture GPU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EncoderBackend {
-    /// `lgx-vaenc` on the capture render node (Intel, AMD, or NVIDIA through
-    /// libva-nvidia-driver, which is decode-only but harmless to try).
-    Vaapi,
-    /// `lgx-nvenc` on the NVIDIA GPU.
-    Nvenc,
-}
-
-impl EncoderBackend {
-    pub fn name(self) -> &'static str {
-        match self {
-            EncoderBackend::Vaapi => "VAAPI",
-            EncoderBackend::Nvenc => "NVENC",
-        }
-    }
-}
 
 /// Which decoder the client should try, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,32 +36,6 @@ pub fn node_for_vulkan<'a>(vk: &VkDeviceInfo, nodes: &'a [DrmNode]) -> Option<&'
 
 pub fn va_caps_for_node<'a>(va: &'a [VaCaps], node: &DrmNode) -> Option<&'a VaCaps> {
     va.iter().find(|c| c.node == node.path)
-}
-
-/// Encoder for a capture node. NVIDIA prefers NVENC even when libva-nvidia
-/// advertises an encode entry point (it does not today), because NVENC is the
-/// supported encoder on that driver; every other driver uses VAAPI.
-pub fn encoder_for_node(
-    node: Option<&DrmNode>,
-    va: Option<&VaCaps>,
-    nvenc_available: bool,
-) -> Option<EncoderBackend> {
-    if let Some(node) = node {
-        if node.is_nvidia() && nvenc_available {
-            return Some(EncoderBackend::Nvenc);
-        }
-        if let Some(caps) = va {
-            if caps.hevc_encode {
-                return Some(EncoderBackend::Vaapi);
-            }
-        }
-        if node.is_nvidia() {
-            // No NVENC (old GPU or missing driver); VAAPI on NVIDIA is
-            // decode-only, so there is no hardware encoder left.
-            return None;
-        }
-    }
-    va.filter(|c| c.hevc_encode).map(|_| EncoderBackend::Vaapi)
 }
 
 /// Ordered decoder plan for the client. `cuda` is whether the CUDA runtime is
@@ -145,15 +100,12 @@ mod tests {
         }
     }
 
-    fn va(node: &DrmNode, encode: bool, decode: bool) -> VaCaps {
+    fn va(node: &DrmNode, decode: bool) -> VaCaps {
         VaCaps {
             node: node.path.clone(),
             vendor: "test".into(),
             hevc_decode: decode,
             hevc_decode_10: false,
-            hevc_encode: encode,
-            hevc_encode_low_power: false,
-            vpp: true,
         }
     }
 
@@ -175,14 +127,10 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_prefers_nvenc_and_cuda() {
+    fn nvidia_prefers_cuda() {
         let intel = node("xe", 0x8086, 128);
         let nv = node("nvidia-drm", 0x10de, 129);
-        assert_eq!(
-            encoder_for_node(Some(&nv), Some(&va(&nv, false, true)), true),
-            Some(EncoderBackend::Nvenc)
-        );
-        let plan = decode_plan(&vk(Some((226, 129)), false), &[intel.clone(), nv], &[va(&intel, false, true)], true);
+        let plan = decode_plan(&vk(Some((226, 129)), false), &[intel.clone(), nv], &[va(&intel, true)], true);
         assert_eq!(plan[0], DecodeBackend::Cuda);
         assert!(plan.contains(&DecodeBackend::Vaapi));
         assert_eq!(*plan.last().unwrap(), DecodeBackend::Software);
@@ -191,24 +139,14 @@ mod tests {
     #[test]
     fn amd_uses_vaapi_on_the_render_node() {
         let amd = node("amdgpu", 0x1002, 128);
-        assert_eq!(
-            encoder_for_node(Some(&amd), Some(&va(&amd, true, true)), true),
-            Some(EncoderBackend::Vaapi)
-        );
-        let plan = decode_plan(&vk(Some((226, 128)), false), std::slice::from_ref(&amd), &[va(&amd, true, true)], true);
+        let plan = decode_plan(&vk(Some((226, 128)), false), std::slice::from_ref(&amd), &[va(&amd, true)], true);
         assert_eq!(&plan[..2], &[DecodeBackend::Vaapi, DecodeBackend::Cuda]);
     }
 
     #[test]
     fn vulkan_video_goes_first_when_advertised() {
         let intel = node("xe", 0x8086, 128);
-        let plan = decode_plan(&vk(Some((226, 128)), true), std::slice::from_ref(&intel), &[va(&intel, true, true)], false);
+        let plan = decode_plan(&vk(Some((226, 128)), true), std::slice::from_ref(&intel), &[va(&intel, true)], false);
         assert_eq!(plan, vec![DecodeBackend::Vulkan, DecodeBackend::Vaapi, DecodeBackend::Software]);
-    }
-
-    #[test]
-    fn no_encoder_without_vaapi_or_nvenc() {
-        let nv = node("nvidia-drm", 0x10de, 128);
-        assert_eq!(encoder_for_node(Some(&nv), None, false), None);
     }
 }

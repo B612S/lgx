@@ -1,9 +1,7 @@
-//! CUDA/NVENC availability, probed through the driver's `libcuda.so.1`.
+//! CUDA/NVDEC availability, probed through the driver's `libcuda.so.1`.
 //!
 //! The client only needs to know whether an NVIDIA decode device exists; the
-//! FFmpeg shim reports the real hwaccel errors. The server uses the same probe
-//! to decide whether starting `lgx-nvenc` is worth it before the helper has
-//! printed its own capabilities.
+//! FFmpeg shim reports the real hwaccel errors.
 
 use std::ffi::CString;
 use std::sync::OnceLock;

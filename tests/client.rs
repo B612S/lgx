@@ -1,5 +1,6 @@
 //! Client-side pure helpers: SDL scancode mapping and client.conf parsing.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use lgx_client::config::{self, Config};
@@ -85,8 +86,11 @@ fn client_config_defaults_profiles_and_overrides_roundtrip() {
     assert_eq!(created.get("audio"), Some("true"));
     assert_eq!(created.get("gamepads"), Some("true"));
     assert_eq!(created.get("clipboard_max_bytes"), Some("1048576"));
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "client.conf holds tokens and must be 0600");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "client.conf holds tokens and must be 0600");
+    }
 
     // A profile can override a shared setting by bare key, qualified key or
     // the global field name.
@@ -120,8 +124,11 @@ fn client_config_defaults_profiles_and_overrides_roundtrip() {
     assert_eq!(reloaded.get_for("archlinux", "audio.mute_unfocused"), Some("false"));
     assert_eq!(reloaded.get_bool_for("archlinux", "cursor_grab"), Some(false));
     assert_eq!(reloaded.instances(), vec!["archlinux".to_string()]);
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }
 
 #[test]

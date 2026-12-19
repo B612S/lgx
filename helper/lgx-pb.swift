@@ -5,10 +5,11 @@
 // helper owns NSPasteboard and speaks a length-framed binary protocol with
 // the Rust server on stdin/stdout:
 //
-//   u32 big-endian payload length, u8 kind (1 = text, 2 = html), payload
+//   u32 big-endian payload length, u8 kind, payload
 //
-// The html payload is the protocol's rich payload: u32 html length, html,
-// then the plain-text fallback.
+// Kinds: 1 = text, 2 = html (u32 LE html length, html, plain fallback),
+// 3 = file record (u32 LE name length, name, u64 LE size, bytes) and
+// 4 = publish the current clipboard now (empty payload, no reply ordering).
 //
 // Changes made here (from the client) do not bounce back: the pasteboard's
 // changeCount is recorded after every write. The initial pasteboard contents
@@ -172,11 +173,11 @@ func apply(_ kind: UInt8, _ payload: Data) {
     lastChange = pasteboard.changeCount
 }
 
-func publish() {
+func publish(force: Bool = false) {
     lock.lock()
     defer { lock.unlock() }
     let change = pasteboard.changeCount
-    if change == lastChange {
+    if !force && change == lastChange {
         return
     }
     lastChange = change
@@ -224,5 +225,9 @@ while true {
     guard let length = readBe32(lengthData, 0) else { break }
     guard let payload = take(Int(length)) else { break }
     guard let kind = kindData.first else { break }
+    if kind == 4 {
+        publish(force: true)
+        continue
+    }
     apply(kind, payload)
 }

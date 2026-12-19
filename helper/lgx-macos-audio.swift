@@ -153,7 +153,7 @@ func firstInputStream(_ device: AudioObjectID) -> AudioStreamID? {
     return streams.first(where: { $0 != 0 })
 }
 
-/// Total-pdf dither, mirroring the Linux server's float32 -> s16le conversion.
+/// Total-pdf dither for the float32 -> s16le conversion.
 func nextUniform() -> Float {
     rng ^= rng >> 12
     rng ^= rng << 25

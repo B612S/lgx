@@ -1,22 +1,25 @@
 //! lgx wire protocol.
 //!
-//! One TCP connection carries authentication, the HEVC video stream, input,
-//! and clipboard. Audio uses a second connection on the next port. Every
-//! message starts with a 12-byte little-endian header; only a few message
-//! types carry a payload whose length is stored in `a`.
+//! QUIC is the only transport. One bidirectional QUIC stream carries
+//! authentication, input, clipboard and control messages in the secure record
+//! layer; HEVC access units travel as QUIC application datagrams on the same
+//! connection. Audio and pairing use their own QUIC connections. Every message
+//! starts with a 12-byte little-endian header; only a few message types carry
+//! a payload whose length is stored in `a`.
 
 use std::io::{self, Read, Write};
 
 pub const VERSION: u16 = 2;
 
-pub mod udp;
+pub mod video;
+
+#[cfg(any(test, feature = "test-transport"))]
+pub mod pipe;
 
 pub mod msg {
     pub const AUTH: u8 = 1;
     /// Server greeting: `code` = codec, `a` = width, `b` = height.
     pub const HELLO: u8 = 2;
-    /// One Annex-B HEVC access unit; length in `a`.
-    pub const VIDEO: u8 = 3;
     pub const KEY: u8 = 4;
     pub const BTN: u8 = 5;
     pub const MOTION: u8 = 6;
@@ -55,24 +58,14 @@ pub mod msg {
     /// The capture geometry changed mid-session: `code` = refresh rate (Hz),
     /// `a` = width, `b` = height. The client asks the user whether to resize.
     pub const RESIZE: u8 = 28;
-    /// The server moved video to UDP: payload is the 32-byte session key and
-    /// `code` is the UDP port. The client answers with one hello datagram from
-    /// its own socket, which tells the server where to send. A client that
-    /// ignores this keeps receiving video over TCP.
-    pub const VIDEO_UDP: u8 = 29;
     /// Clock probe reply: payload is the server's monotonic time in
     /// microseconds (u64 LE). The client turns it into the offset between the
     /// two clocks and can then report the capture-to-present latency.
     pub const PONG: u8 = 31;
-    /// The client missed UDP video fragments. Payload: u32 LE frame id,
-    /// u16 LE count, then `count` u16 LE fragment indices. The server resends
-    /// those datagrams unchanged, so the receiver's nonce and duplicate
-    /// checks still apply.
-    pub const NACK: u8 = 32;
-    /// The client can receive video as UDP datagrams. Sent once after
-    /// `CURSOR_SHAPE`; a server that predates UDP ignores it, and an old
-    /// client never asks, so neither side breaks.
-    pub const UDP_VIDEO: u8 = 30;
+    /// The client is ready for video as QUIC datagrams. Sent after its
+    /// decoder is open; the server forces an IDR and starts sending access
+    /// units as fragmented QUIC datagrams. There is no TCP fallback.
+    pub const VIDEO_READY: u8 = 30;
     /// Server-side cursor is hidden (for example a video player hides it).
     /// The client must hide its locally drawn pointer until the next
     /// CURSOR_IMAGE.
@@ -210,7 +203,6 @@ impl Msg {
 pub fn payload_len(m: &Msg) -> usize {
     match m.typ {
         msg::AUTH
-        | msg::VIDEO
         | msg::KEYMAP
         | msg::CLIP_SET
         | msg::CLIP_DATA
@@ -219,8 +211,6 @@ pub fn payload_len(m: &Msg) -> usize {
         | msg::FILE_BEGIN
         | msg::FILE_DATA
         | msg::GAMEPAD
-        | msg::VIDEO_UDP
-        | msg::NACK
         | msg::PONG
         | msg::CURSOR_IMAGE => m.a.max(0) as usize,
         _ => 0,
@@ -284,21 +274,21 @@ mod tests {
 
     #[test]
     fn payload_rules() {
-        assert_eq!(payload_len(&Msg::new(msg::VIDEO, 0, 33, 0)), 33);
+        assert_eq!(payload_len(&Msg::new(msg::CLIP_DATA, 0, 33, 0)), 33);
         assert_eq!(payload_len(&Msg::new(msg::KEY, 30, 1, 0)), 0);
-        assert_eq!(payload_len(&Msg::new(msg::CLIP_DATA, 0, 7, 0)), 7);
+        assert_eq!(payload_len(&Msg::new(msg::PING, 0, 7, 0)), 0);
     }
 
     #[test]
     fn stream_roundtrip() {
         let mut buf = Vec::new();
         write_msg(&mut buf, Msg::new(msg::HELLO, 1, 1920, 1080), &[]).unwrap();
-        write_msg(&mut buf, Msg::new(msg::VIDEO, 0, 5, 0), b"hello").unwrap();
+        write_msg(&mut buf, Msg::new(msg::CLIP_DATA, 0, 5, 0), b"hello").unwrap();
         let mut cur = buf.as_slice();
         let (hello, _) = read_msg(&mut cur).unwrap();
         assert_eq!((hello.typ, hello.code, hello.a, hello.b), (msg::HELLO, 1, 1920, 1080));
-        let (video, data) = read_msg(&mut cur).unwrap();
-        assert_eq!(video.typ, msg::VIDEO);
+        let (clip, data) = read_msg(&mut cur).unwrap();
+        assert_eq!(clip.typ, msg::CLIP_DATA);
         assert_eq!(data, b"hello");
     }
 }

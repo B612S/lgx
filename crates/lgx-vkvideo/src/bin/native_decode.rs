@@ -4,7 +4,7 @@ use lgx_vkvideo::bitstream::{annexb_nals, nal_type, PpsInfo, SpsInfo, VpsInfo};
 use lgx_vkvideo::decoder::NativeDecoder;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args().nth(1).unwrap_or_else(|| "/tmp/lgx-server.hevc".into());
+    let path = std::env::args().nth(1).unwrap_or_else(|| "/tmp/lgx.hevc".into());
     let data = std::fs::read(&path)?;
     let mut decoder = NativeDecoder::new()?;
     let mut vps: Option<VpsInfo> = None;

@@ -2,8 +2,8 @@
 # Build with packaging/build.sh; bump pkgrel on every rebuild.
 pkgname=lgx-client
 pkgver=0.5.0
-pkgrel=6
-pkgdesc='lgx: zero-copy HEVC client (NVDEC/VAAPI decode)'
+pkgrel=8
+pkgdesc='lgx: low-latency HEVC client (Vulkan, NVDEC/VAAPI decode)'
 arch=('x86_64')
 url='https://github.com/B612S/lgx'
 license=('MIT')

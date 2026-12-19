@@ -1,7 +1,6 @@
 // lgx-vtenc: ScreenCaptureKit -> VideoToolbox HEVC -> Annex-B access units on stdout.
 //
 // Wire format per access unit: 4-byte big-endian length + Annex-B bytes.
-// Mirrors helper/lgx-vaenc.c on Linux, so the Rust server side stays unchanged.
 //
 // usage: lgx-vtenc [--width W] [--height H] [--fps N] [--bitrate BPS]
 //                  [--display N] [--seconds S] [--out FILE] [--list]

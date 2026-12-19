@@ -1,6 +1,7 @@
-//! Child-process Qt reconnect dialog. The SDL/Vulkan client never links Qt;
-//! `lgx-reconnect-qt` shows the system-styled window and exits with 2 when
-//! the user cancels.
+//! Child-process reconnect dialog. The SDL/Vulkan client never shows it
+//! itself; the platform helper (`lgx-reconnect-qt` on Linux, an AppKit helper
+//! on macOS, a Win32 helper on Windows) shows the window and exits with 2
+//! when the user cancels.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -12,16 +13,35 @@ pub struct Dialog {
     stdin: Option<ChildStdin>,
 }
 
+fn helper_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "lgx-reconnect-qt"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "lgx-reconnect-macos"
+    }
+    #[cfg(windows)]
+    {
+        "lgx-reconnect.exe"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        "lgx-reconnect"
+    }
+}
+
 fn helper_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name("lgx-reconnect-qt");
+        let sibling = exe.with_file_name(helper_name());
         if sibling.is_file() {
             return Some(sibling);
         }
     }
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("lgx-reconnect-qt");
+        let candidate = dir.join(helper_name());
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -34,20 +54,23 @@ impl Dialog {
         let helper = match helper_path() {
             Some(p) => p,
             None => {
-                eprintln!("lgx-client: reconnect dialog not found (lgx-reconnect-qt)");
+                eprintln!(
+                    "lgx-client: reconnect dialog not found ({})",
+                    helper_name()
+                );
                 return None;
             }
         };
-        let mut child = match Command::new(&helper)
-            .arg("--name")
+        let mut cmd = Command::new(&helper);
+        cmd.arg("--name")
             .arg(name)
             .arg("--attempt")
             .arg(attempt.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        crate::platform::hide_console(&mut cmd);
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!(

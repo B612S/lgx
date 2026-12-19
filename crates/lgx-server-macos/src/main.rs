@@ -1,23 +1,23 @@
 //! lgx-server-macos: HEVC streaming of a macOS desktop over the lgx protocol.
 //!
-//! Differences from the Linux server, all forced by the platform:
+//! The server is macOS-only; the Linux server was removed. Platform notes:
 //!
 //! * Capture + encode live in `lgx-vtenc` (ScreenCaptureKit -> VideoToolbox),
 //!   spawned as a child. It emits `u32 length + Annex-B access unit` on
-//!   stdout, which is exactly what `lgx-vaenc` feeds the Linux server.
+//!   stdout.
 //! * ScreenCaptureKit is change-driven: a frame is produced only when the
 //!   desktop changes, so the stream is event-driven rather than a fixed frame
 //!   rate. The client presents every decoded frame (`present_hz = 0`), which
 //!   keeps the last image on screen between changes.
-//! * Input goes through `lgx-cginput` (CGEvent) instead of kernel `uinput`,
-//!   because macOS has no uinput and input injection needs the Accessibility
-//!   TCC grant.
-//! * Audio comes from `lgx-macos-audio` (Core Audio process tap) instead of
-//!   PipeWire. The tap is read only while an audio client is connected and
+//! * Input goes through `lgx-cginput` (CGEvent); input injection needs the
+//!   Accessibility TCC grant.
+//! * Audio comes from `lgx-macos-audio` (Core Audio process tap). The tap is
+//!   read only while an audio client is connected and
 //!   mutes local playback for that time, so the guest hears the Mac and the
 //!   Mac itself stays quiet. The first tap also needs the "System Audio
 //!   Recording" TCC grant.
-//! * The clipboard (wl-clipboard) is not implemented yet.
+//! * Clipboard is bridged through `lgx-pb` (NSPasteboard), for text, rich text
+//!   and single files.
 //! * The process must run inside the logged-in GUI session (LaunchAgent):
 //!   Screen Recording and System Audio Recording are denied to anything
 //!   spawned from `sshd`.
@@ -37,7 +37,6 @@
 //!   lgx-server-macos --pair --pair-name NAME [--pair-port 5904]
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -48,7 +47,7 @@ use std::thread::{self, JoinHandle};
 use lgx_proto::auth;
 use lgx_proto::msg;
 use lgx_proto::secure::{server_handshake, server_read_id, Secure};
-use lgx_proto::{codec, file, Msg};
+use lgx_proto::{codec, file, video, Msg};
 
 use config::Config;
 
@@ -88,7 +87,7 @@ fn monotonic_us() -> u64 {
             (info.numer as u64, (info.denom as u64).max(1))
         });
         let ticks = unsafe { mach_absolute_time() } as u128;
-        return (ticks * numer as u128 / denom as u128 / 1000) as u64;
+        (ticks * numer as u128 / denom as u128 / 1000) as u64
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -387,16 +386,15 @@ fn rotate(args: &Args) -> std::io::Result<()> {
 /// Serve one pairing request: the client proves it knows the code, and gets the
 /// long-term token plus the ports to write into its profile.
 fn pair_client(
-    stream: std::net::TcpStream,
+    stream: Box<dyn lgx_proto::secure::Stream>,
     code: &str,
     name: &str,
     token: &str,
     video_port: u16,
     audio_port: u16,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let secure = server_handshake(stream, code)?;
+    secure.set_read_timeout(Some(Duration::from_secs(30)))?;
     secure.send_bytes(format!("{name}\n{token}\n{video_port}\n{audio_port}").as_bytes())?;
     let ack = secure.recv_bytes()?;
     if ack != b"ok" {
@@ -407,7 +405,7 @@ fn pair_client(
     Ok(())
 }
 
-/// One-shot pairing endpoint, mirroring `lgx-server --pair`.
+/// One-shot pairing endpoint.
 fn run_pair(args: &Args) -> std::io::Result<()> {
     if args.token.is_empty() {
         return Err(std::io::Error::other("no token; run --rotate first"));
@@ -416,9 +414,8 @@ fn run_pair(args: &Args) -> std::io::Result<()> {
     let video_port = port_of(&args.listen);
     let audio_port = args.audio_listen.as_deref().map(port_of).unwrap_or(video_port + 1);
     let addr = format!("{host}:{}", args.pair_port);
-    let listener = TcpListener::bind(&addr)
+    let listener = lgx_quic::Server::bind(&addr)
         .map_err(|e| std::io::Error::other(format!("bind {addr}: {e}")))?;
-    listener.set_nonblocking(true)?;
     let code = auth::generate();
     info!("pairing code: {code}");
     info!("on the client run:");
@@ -433,16 +430,21 @@ fn run_pair(args: &Args) -> std::io::Result<()> {
         if Instant::now() >= deadline {
             return Err(std::io::Error::other("pairing timed out"));
         }
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                // On macOS an accepted socket inherits O_NONBLOCK from the
-                // listener, which turns every read into EAGAIN. Pairing needs
-                // ordinary blocking reads with a timeout.
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
+        match listener.accept_timeout(Duration::from_secs(1)) {
+            Ok(Some(session)) => {
+                let peer = session.remote_address();
                 info!("pairing client from {peer}");
-                match pair_client(stream, &code, &args.pair_name, &args.token, video_port, audio_port)
-                {
+                let result = session.accept_stream().and_then(|stream| {
+                    pair_client(
+                        Box::new(stream),
+                        &code,
+                        &args.pair_name,
+                        &args.token,
+                        video_port,
+                        audio_port,
+                    )
+                });
+                match result {
                     Ok(()) => {
                         info!(
                             "paired {peer} as {}; video={video_port} audio={audio_port}",
@@ -459,9 +461,7 @@ fn run_pair(args: &Args) -> std::io::Result<()> {
                     }
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            Ok(None) => {}
             Err(e) => return Err(e),
         }
     }
@@ -741,14 +741,14 @@ fn main() {
 
     let args = Arc::new(args);
 
-    let listener = match TcpListener::bind(&args.listen) {
+    let listener = match lgx_quic::Server::bind(&args.listen) {
         Ok(l) => l,
         Err(e) => {
             warn!("bind {}: {e}", args.listen);
             std::process::exit(1);
         }
     };
-    info!("listening on {}", args.listen);
+    info!("listening on {} (QUIC)", args.listen);
 
     if args.audio {
         let addr = args
@@ -767,8 +767,8 @@ fn main() {
             .ok();
     }
 
-    for incoming in listener.incoming() {
-        let stream = match incoming {
+    loop {
+        let session = match listener.accept() {
             Ok(s) => s,
             Err(e) => {
                 warn!("accept: {e}");
@@ -776,19 +776,26 @@ fn main() {
             }
         };
         let args = Arc::clone(&args);
-        // One client at a time, like the Linux server.
+        // One client at a time.
+        let peer = session.remote_address();
         let secure = {
-            let mut stream = stream;
-            let id = match server_read_id(&mut stream) {
-                Ok(id) => id,
+            let mut stream = match session.accept_stream() {
+                Ok(stream) => stream,
                 Err(e) => {
-                    warn!("client id: {e}");
+                    warn!("stream from {peer}: {e}");
                     continue;
                 }
             };
-            match server_handshake(stream, &args.token) {
+            let id = match server_read_id(&mut stream) {
+                Ok(id) => id,
+                Err(e) => {
+                    warn!("client id from {peer}: {e}");
+                    continue;
+                }
+            };
+            match server_handshake(Box::new(stream), &args.token) {
                 Ok(s) => {
-                    info!("client {id} authenticated");
+                    info!("client {id} authenticated from {peer}");
                     Arc::new(s)
                 }
                 Err(e) => {
@@ -798,14 +805,14 @@ fn main() {
             }
         };
 
-        if let Err(e) = serve(&args, secure) {
+        if let Err(e) = serve(&args, secure, session) {
             warn!("session ended: {e}");
         }
         info!("client disconnected, waiting for the next one");
     }
 }
 
-fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
+fn serve(args: &Args, secure: Arc<Secure>, session: lgx_quic::Session) -> std::io::Result<()> {
     let (mut capture, w, h, fps, display_id) = spawn_capture(args)?;
     // The capture helper's stdin asks for an IDR and carries bitrate changes.
     let capture_stdin: Arc<Mutex<Option<std::process::ChildStdin>>> =
@@ -838,6 +845,7 @@ fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
     // client must never keep the single-client server busy.
     let alive = Arc::new(AtomicBool::new(true));
     let need_idr = Arc::new(AtomicBool::new(false));
+    let video_ready = Arc::new(AtomicBool::new(false));
     let cursor_enabled = Arc::new(AtomicBool::new(false));
     let cursor_last: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let cursor_hidden = Arc::new(AtomicBool::new(false));
@@ -915,6 +923,7 @@ fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
     let sec_reader = Arc::clone(&secure);
     let reader_alive = Arc::clone(&alive);
     let reader_idr = Arc::clone(&need_idr);
+    let reader_video_ready = Arc::clone(&video_ready);
     let mut input_child = input;
     let input_stdin = input_child.as_mut().map(|c| {
         let stdin = c.stdin.take().expect("stdin piped");
@@ -926,15 +935,13 @@ fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
         let cursor_last = Arc::clone(&cursor_last);
         let cursor_hidden = Arc::clone(&cursor_hidden);
         thread::spawn(move || {
-            // A read timeout lets the thread notice a dead peer instead of
-            // blocking in recv_msg forever.
-            let _ = sec_reader.set_read_timeout(Some(Duration::from_millis(500)));
             let _ = write_controls(
                 &sec_reader,
                 &mut cmd,
                 &reader_alive,
                 &pb,
                 &reader_idr,
+                &reader_video_ready,
                 &cursor_enabled,
                 &cursor_last,
                 &cursor_hidden,
@@ -947,6 +954,7 @@ fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
         let a = Arc::clone(&alive);
         let pb = Arc::clone(&pb_stdin);
         let idr = Arc::clone(&need_idr);
+        let video_ready = Arc::clone(&video_ready);
         let cursor_enabled = Arc::clone(&cursor_enabled);
         let cursor_last = Arc::clone(&cursor_last);
         let cursor_hidden = Arc::clone(&cursor_hidden);
@@ -959,6 +967,7 @@ fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
                     &a,
                     &pb,
                     &idr,
+                    &video_ready,
                     &cursor_enabled,
                     &cursor_last,
                     &cursor_hidden,
@@ -1039,6 +1048,9 @@ fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
         * 1000;
     let mut late = 0u64;
     let mut max_age_ms = 0u64;
+    // Frame ids are per session; the first access unit sent is an IDR.
+    let mut next_frame: u32 = 1;
+    let mut video_synced = false;
     let mut bitrate = args.bitrate;
     let min_bitrate = (args.bitrate / 8).max(4_000_000);
     let mut clean_windows = 0u32;
@@ -1140,17 +1152,37 @@ fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
                 // waits, so a steady stream is not delayed.
                 let n = au.len();
                 let send_started = Instant::now();
-                // `code`/`b` carry a 48-bit capture timestamp in microseconds;
-                // zero means unknown. The client uses it to align video with
-                // the audio stream, which carries the same server clock.
-                let code = (capture_us >> 32) as u16;
-                let b = capture_us as u32 as i32;
-                let sent = secure.send_msg(Msg::new(msg::VIDEO, code, n as i32, b), &au);
-                send_secs += send_started.elapsed().as_secs_f64();
-                if let Err(e) = sent {
-                    break Err(e);
+                // Video is only QUIC datagrams. Until the client says its
+                // decoder is open there is nowhere to send; the first
+                // access unit after that is forced to be an IDR.
+                if !video_ready.load(Ordering::Relaxed) {
+                    continue;
                 }
-                if is_idr(&au) {
+                let keyframe = is_idr(&au);
+                if !video_synced {
+                    if !keyframe {
+                        need_idr.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    video_synced = true;
+                }
+                match send_video_datagrams(
+                    &session,
+                    &au,
+                    capture_us,
+                    keyframe,
+                    &mut next_frame,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        need_idr.store(true, Ordering::Relaxed);
+                        video_synced = false;
+                        continue;
+                    }
+                    Err(e) => break Err(e),
+                }
+                send_secs += send_started.elapsed().as_secs_f64();
+                if keyframe {
                     keyframes += 1;
                     key_bytes += n as u64;
                 }
@@ -1189,10 +1221,70 @@ fn serve(args: &Args, secure: Arc<Secure>) -> std::io::Result<()> {
         let _ = child.kill();
         let _ = child.wait();
     }
+    // Unblock the control reader (and the launcher-socket reader) now that
+    // the session is over; QUIC cannot half-close a stream by dropping a
+    // socket timeout like the old TCP reader did.
+    secure.close();
     if let Some(h) = input_handle {
         let _ = h.join();
     }
     result
+}
+
+/// Send one HEVC access unit as fragmented QUIC datagrams.
+///
+/// Returns `Ok(false)` when the access unit cannot be represented (too many
+/// fragments); the caller then requests an IDR instead of sending a partial
+/// frame. Errors are fatal to the session because there is no fallback.
+fn send_video_datagrams(
+    session: &lgx_quic::Session,
+    au: &[u8],
+    capture_us: u64,
+    keyframe: bool,
+    next_frame: &mut u32,
+) -> std::io::Result<bool> {
+    if au.is_empty() {
+        return Ok(false);
+    }
+    let max_datagram = session.max_datagram_size().ok_or_else(|| {
+        std::io::Error::other("client does not support QUIC datagrams; video requires them")
+    })?;
+    let payload = max_datagram
+        .saturating_sub(video::HEADER_LEN)
+        .min(video::MAX_PAYLOAD);
+    if payload == 0 {
+        return Err(std::io::Error::other("QUIC datagram size is too small"));
+    }
+    let count = au.len().div_ceil(payload);
+    if count > video::MAX_FRAGMENTS {
+        warn!("access unit {} bytes needs {count} fragments; requesting an IDR", au.len());
+        return Ok(false);
+    }
+    let frame_id = *next_frame;
+    *next_frame = next_frame.wrapping_add(1);
+    for (index, part) in au.chunks(payload).enumerate() {
+        let header = video::Header {
+            flags: if keyframe { video::FLAG_KEYFRAME } else { 0 },
+            frame_id,
+            frag_idx: index as u16,
+            frag_count: count as u16,
+            ts_us: capture_us,
+        };
+        let mut datagram = Vec::with_capacity(video::HEADER_LEN + part.len());
+        datagram.extend_from_slice(&header.encode());
+        datagram.extend_from_slice(part);
+        if let Err(e) = session.send_datagram(&datagram) {
+            if e.kind() == ErrorKind::InvalidInput {
+                // The path/peer datagram limit shrank after we sized the
+                // frame. Drop this access unit and request a fresh IDR; the
+                // next frame will use the new limit.
+                warn!("QUIC datagram too large for current path: {e}");
+                return Ok(false);
+            }
+            return Err(e);
+        }
+    }
+    Ok(true)
 }
 
 fn write_clip(out: &mut impl Write, kind: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -1212,6 +1304,7 @@ fn write_controls(
     alive: &Arc<AtomicBool>,
     pb: &Mutex<Option<std::process::ChildStdin>>,
     need_idr: &Arc<AtomicBool>,
+    video_ready: &Arc<AtomicBool>,
     cursor_enabled: &Arc<AtomicBool>,
     cursor_last: &Arc<Mutex<Option<Vec<u8>>>>,
     cursor_hidden: &Arc<AtomicBool>,
@@ -1250,6 +1343,14 @@ fn write_controls(
             // The client had to drop packets and wants a keyframe now.
             msg::IDR => {
                 need_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            // The decoder is open: start video as QUIC datagrams from a
+            // fresh IDR. There is no TCP fallback.
+            msg::VIDEO_READY => {
+                video_ready.store(true, std::sync::atomic::Ordering::Relaxed);
+                need_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                info!("client ready for QUIC video datagrams");
                 continue;
             }
             msg::CLIP_SET => {

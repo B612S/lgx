@@ -3,7 +3,7 @@ name = "lgx-server-macos"
 version = "0.5.0"
 edition = "2021"
 license = "MIT"
-description = "lgx server for macOS: ScreenCaptureKit + VideoToolbox instead of wlr-screencopy + VAAPI"
+description = "lgx server for macOS: ScreenCaptureKit capture + VideoToolbox HEVC"
 
 [[bin]]
 name = "lgx-server-macos"
@@ -12,4 +12,5 @@ path = "src/main.rs"
 [dependencies]
 flacenc = "0.5.1"
 lgx-proto = { path = "../lgx-proto" }
+lgx-quic = { path = "../lgx-quic" }
 libc = "0.2"

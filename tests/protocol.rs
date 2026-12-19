@@ -1,5 +1,6 @@
 //! Wire-format tests: headers, payload rules, clipboard framing and auth.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use lgx_proto::{auth, decode_rich, encode_rich, evdev, file, msg, payload_len, read_msg, write_msg, Msg, VERSION};
@@ -31,7 +32,6 @@ fn header_roundtrips_boundary_values() {
 fn payload_types_use_field_a() {
     let payload_types = [
         msg::AUTH,
-        msg::VIDEO,
         msg::KEYMAP,
         msg::CLIP_SET,
         msg::CLIP_DATA,
@@ -66,6 +66,7 @@ fn control_types_ignore_field_a() {
         msg::AUDIO_SYNC,
         msg::CURSOR_SHAPE,
         msg::CURSOR_HIDDEN,
+        msg::VIDEO_READY,
     ];
     for typ in control {
         assert_eq!(payload_len(&Msg::new(typ, 0, 1234, 0)), 0, "type {typ}");
@@ -78,7 +79,7 @@ fn stream_carries_multiple_messages_and_a_large_payload() {
     let mut wire = Vec::new();
     write_msg(&mut wire, Msg::new(msg::HELLO, 1, 1920, 1080), &[]).unwrap();
     write_msg(&mut wire, Msg::new(msg::AUTH, 0, 5, 0), b"token").unwrap();
-    write_msg(&mut wire, Msg::new(msg::VIDEO, 0, big.len() as i32, 0), &big).unwrap();
+    write_msg(&mut wire, Msg::new(msg::CLIP_DATA, 0, big.len() as i32, 0), &big).unwrap();
 
     let mut cur = wire.as_slice();
     let (hello, none) = read_msg(&mut cur).unwrap();
@@ -87,7 +88,7 @@ fn stream_carries_multiple_messages_and_a_large_payload() {
     let (auth, token) = read_msg(&mut cur).unwrap();
     assert_eq!((auth.typ, token.as_slice()), (msg::AUTH, b"token".as_slice()));
     let (video, body) = read_msg(&mut cur).unwrap();
-    assert_eq!((video.typ, body.len()), (msg::VIDEO, big.len()));
+    assert_eq!((video.typ, body.len()), (msg::CLIP_DATA, big.len()));
     assert_eq!(body, big);
     assert!(cur.is_empty());
 }
@@ -230,8 +231,11 @@ fn credentials_are_saved_private_and_load_in_both_formats() {
     auth::save_credentials("archlinux", "secret-token").unwrap();
     let creds = auth::load_credentials().unwrap();
     assert_eq!((creds.id.as_str(), creds.token.as_str()), ("archlinux", "secret-token"));
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "credentials must be readable only by the owner");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "credentials must be readable only by the owner");
+    }
 
     // `load` is the legacy single-token reader; a two-line credentials file is
     // only understood by `load_credentials`.

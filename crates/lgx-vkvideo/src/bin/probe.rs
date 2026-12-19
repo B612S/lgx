@@ -380,7 +380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Sequence decode: up to 10 VCL pictures with a two-slot DPB.
         unsafe {
-            if let Ok(data) = std::fs::read("/tmp/lgx-server.hevc") {
+            if let Ok(data) = std::fs::read("/tmp/lgx.hevc") {
                 let nals = annexb_nals(&data);
                 let vcl: Vec<&[u8]> = nals
                     .iter()

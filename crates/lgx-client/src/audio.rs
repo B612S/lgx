@@ -1,9 +1,14 @@
-//! Audio playback over the native PipeWire stream API.
+//! Audio playback.
 //!
-//! PCM received from the server is written into a ring buffer; the PipeWire
-//! process callback drains it into the playback stream. No `pacat` child and
-//! no PulseAudio compatibility layer are involved, so there is nothing that
-//! can outlive the client and the mixer sees the stream's real properties.
+//! Linux uses the native PipeWire stream API. macOS and Windows use the SDL3
+//! playback stream (Core Audio / WASAPI underneath), which is opened on the
+//! main thread because the SDL subsystem handles are main-thread bound; the
+//! network reader runs on its own thread in every case.
+//!
+//! PCM received from the server is written into a ring buffer and the
+//! playback callback drains it. No `pacat` child and no PulseAudio
+//! compatibility layer are involved on Linux, so nothing can outlive the
+//! client and the mixer sees the stream's real properties.
 //!
 //! Timestamp-aware servers prefix every record with `LGXA`, the server
 //! timestamp of the first sample and the PCM length. The playback callback
@@ -18,22 +23,29 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lgx_proto::{msg, secure, Msg};
-use pipewire as pw;
-use pw::properties::properties;
-use pw::spa;
-use pw::spa::pod::Pod;
 use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split};
 use ringbuf::HeapRb;
 
+#[cfg(target_os = "linux")]
+use pipewire as pw;
+#[cfg(target_os = "linux")]
+use pw::properties::properties;
+#[cfg(target_os = "linux")]
+use pw::spa;
+#[cfg(target_os = "linux")]
+use pw::spa::pod::Pod;
+
+#[cfg(not(target_os = "linux"))]
+use sdl3::audio::{AudioCallback, AudioFormat, AudioSpec, AudioStream, AudioStreamWithCallback};
+
 const RING_BYTES: usize = 64 * 1024;
 /// Playout cushion: three server chunks at 48 kHz stereo s16le (~64 ms).
-/// Two chunks left the stream with almost no margin for scheduler/TCP jitter.
+/// Two chunks left the stream with almost no margin for scheduler/network jitter.
 const TARGET_BYTES: usize = 12 * 1024;
 /// Only trim a runaway backlog (clock drift), never the normal cushion.
 const HIGH_WATER: usize = 32 * 1024;
@@ -145,8 +157,71 @@ impl PlaybackState {
             timeline.refresh(&self.sync);
         }
     }
+
+    /// Fill one playback request. The size, prebuffer and trimming policy is
+    /// shared between the PipeWire and SDL callbacks so both platforms behave
+    /// the same way.
+    fn fill_output(&mut self, slice: &mut [u8]) {
+        let size = slice.len();
+        let target = TARGET_BYTES.max(size).min(RING_BYTES / 2);
+        if self.paused.load(Ordering::Relaxed) {
+            // Drop whatever was queued before the window lost focus.
+            let mut scratch = [0u8; 8192];
+            let mut drained = 0usize;
+            loop {
+                let n = self.cons.pop_slice(&mut scratch);
+                if n == 0 {
+                    break;
+                }
+                drained += n;
+            }
+            self.advance(drained);
+            self.prebuffer = true;
+            slice.fill(0);
+        } else if self.prebuffer {
+            if self.cons.occupied_len() < target {
+                slice.fill(0);
+            } else {
+                self.prebuffer = false;
+                let n = self.cons.pop_slice(slice);
+                if n < size {
+                    slice[n..].fill(0);
+                }
+                self.advance(n);
+            }
+        } else {
+            // Keep the normal cushion. Only a runaway backlog (a very long
+            // stall or clock drift) is trimmed, and then only down to
+            // LOW_WATER, not on every callback: trimming to a single quantum
+            // discarded most of each server chunk and produced constant
+            // underrun/stutter.
+            if self.cons.occupied_len() > HIGH_WATER {
+                let mut scratch = [0u8; 8192];
+                let mut dropped = 0usize;
+                while self.cons.occupied_len() > LOW_WATER {
+                    let n = self.cons.pop_slice(&mut scratch);
+                    if n == 0 {
+                        break;
+                    }
+                    dropped += n;
+                }
+                self.advance(dropped);
+            }
+            let n = self.cons.pop_slice(slice);
+            if n < size {
+                slice[n..].fill(0);
+                self.underruns.fetch_add(1, Ordering::Relaxed);
+                // Rebuild the cushion instead of continuing to run on empty;
+                // otherwise one late chunk becomes a run of tiny gaps and
+                // clipped syllables.
+                self.prebuffer = true;
+            }
+            self.advance(n);
+        }
+    }
 }
 
+#[cfg(target_os = "linux")]
 fn pipewire_thread(
     state: PlaybackState,
     quit: pw::channel::Receiver<()>,
@@ -156,7 +231,8 @@ fn pipewire_thread(
 ) -> Result<(), String> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| format!("main loop: {e}"))?;
-    let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| format!("context: {e}"))?;
+    let context =
+        pw::context::ContextRc::new(&mainloop, None).map_err(|e| format!("context: {e}"))?;
     // The mixer labels the application from the PipeWire client, not only
     // from the stream node; set the client properties as well.
     let client_props = properties! {
@@ -190,7 +266,8 @@ fn pipewire_thread(
     // other clients in the graph, and the ring target follows the buffer.
     props.insert(*pw::keys::NODE_LATENCY, "1024/48000");
 
-    let stream = pw::stream::StreamBox::new(&core, "lgx audio", props).map_err(|e| format!("stream: {e}"))?;
+    let stream =
+        pw::stream::StreamBox::new(&core, "lgx audio", props).map_err(|e| format!("stream: {e}"))?;
     let mut ready = Some(ready);
     let _listener = stream
         .add_local_listener_with_user_data(state)
@@ -223,62 +300,7 @@ fn pipewire_thread(
                 TARGET_BYTES
             };
             let size = requested.min(slice.len()) & !3;
-            let slice = &mut slice[..size];
-            let target = TARGET_BYTES.max(size).min(RING_BYTES / 2);
-            if state.paused.load(Ordering::Relaxed) {
-                // Drop whatever was queued before the window lost focus.
-                let mut scratch = [0u8; 8192];
-                let mut drained = 0usize;
-                loop {
-                    let n = state.cons.pop_slice(&mut scratch);
-                    if n == 0 {
-                        break;
-                    }
-                    drained += n;
-                }
-                state.advance(drained);
-                state.prebuffer = true;
-                slice[..size].fill(0);
-            } else if state.prebuffer {
-                if state.cons.occupied_len() < target {
-                    slice[..size].fill(0);
-                } else {
-                    state.prebuffer = false;
-                    let n = state.cons.pop_slice(&mut slice[..size]);
-                    if n < size {
-                        slice[n..size].fill(0);
-                    }
-                    state.advance(n);
-                }
-            } else {
-                // Keep the normal cushion. Only a runaway backlog (a very
-                // long stall or clock drift) is trimmed, and then only down
-                // to LOW_WATER, not on every callback: trimming to a single
-                // quantum discarded most of each server chunk and produced
-                // constant underrun/stutter.
-                if state.cons.occupied_len() > HIGH_WATER {
-                    let mut scratch = [0u8; 8192];
-                    let mut dropped = 0usize;
-                    while state.cons.occupied_len() > LOW_WATER {
-                        let n = state.cons.pop_slice(&mut scratch);
-                        if n == 0 {
-                            break;
-                        }
-                        dropped += n;
-                    }
-                    state.advance(dropped);
-                }
-                let n = state.cons.pop_slice(&mut slice[..size]);
-                if n < size {
-                    slice[n..size].fill(0);
-                    state.underruns.fetch_add(1, Ordering::Relaxed);
-                    // Rebuild the cushion instead of continuing to run on
-                    // empty; otherwise one late chunk becomes a run of tiny
-                    // gaps and clipped syllables.
-                    state.prebuffer = true;
-                }
-                state.advance(n);
-            }
+            state.fill_output(&mut slice[..size]);
             let chunk = data.chunk_mut();
             *chunk.offset_mut() = 0;
             *chunk.stride_mut() = 4;
@@ -329,6 +351,7 @@ fn pipewire_thread(
 }
 
 /// Producer side of the playback ring plus the handles the network loop needs.
+#[cfg(target_os = "linux")]
 type Playback = (
     ringbuf::HeapProd<u8>,
     pw::channel::Sender<()>,
@@ -339,7 +362,12 @@ type Playback = (
     Arc<Mutex<Timeline>>,
 );
 
-fn spawn_playback(app_name: &str, media_name: &str, sync: Arc<Sync>) -> io::Result<Playback> {
+#[cfg(target_os = "linux")]
+fn spawn_playback(
+    app_name: &str,
+    media_name: &str,
+    sync: Arc<Sync>,
+) -> io::Result<Playback> {
     let ring = HeapRb::<u8>::new(RING_BYTES);
     let (prod, cons) = ring.split();
     let paused = Arc::new(AtomicBool::new(false));
@@ -368,7 +396,132 @@ fn spawn_playback(app_name: &str, media_name: &str, sync: Arc<Sync>) -> io::Resu
     Ok((prod, quit_tx, handle, paused, underruns, ready_rx, timeline))
 }
 
-pub fn run(
+/// The network side of the audio port. Platform playback only supplies the
+/// ring producer and the paused/underrun handles.
+#[allow(clippy::too_many_arguments)]
+fn network_loop(
+    addr: &str,
+    client_id: &str,
+    token: &str,
+    mute_unfocused: Arc<AtomicBool>,
+    focus: Arc<AtomicBool>,
+    sync: Arc<Sync>,
+    mut audio_tx: ringbuf::HeapProd<u8>,
+    timeline: Arc<Mutex<Timeline>>,
+    paused: Arc<AtomicBool>,
+    underruns: Arc<AtomicU64>,
+    ready: std::sync::mpsc::Receiver<()>,
+) -> io::Result<()> {
+    // Connect the audio socket only after the playback stream is streaming.
+    // Otherwise the server can send hundreds of milliseconds of audio while
+    // the stream is still linking, and that backlog becomes permanent
+    // latency in the ring buffer.
+    let _ = ready.recv_timeout(Duration::from_secs(2));
+
+    let session = lgx_quic::Session::connect(addr)?;
+    let stream = session.open_stream()?;
+    let secure = secure::client_handshake_id(Box::new(stream), client_id, token)?;
+    secure.send_bytes(token.as_bytes())?;
+    // Opt in to the timestamped LGXA records. An old server ignores this
+    // frame (it is client -> server, so it cannot corrupt playback) and
+    // keeps sending raw PCM, which the parser below still accepts.
+    secure.send_msg(Msg::new(msg::AUDIO_SYNC, 0, 0, 0), &[])?;
+    // Ask for lossless FLAC records. A server that predates them ignores
+    // this frame and keeps sending LGXA PCM, which the parser below still
+    // accepts.
+    secure.send_msg(Msg::new(msg::AUDIO_FLAC, 0, 0, 0), &[])?;
+
+    let mut total = 0u64;
+    let mut last = Instant::now();
+    let mut logged_sync = false;
+    loop {
+        let chunk = match secure.recv_bytes() {
+            Ok(chunk) => chunk,
+            Err(e) => break Err(e),
+        };
+        if chunk.is_empty() {
+            break Ok(());
+        }
+        let mute = mute_unfocused.load(Ordering::Relaxed) && !focus.load(Ordering::Relaxed);
+        paused.store(mute, Ordering::Relaxed);
+        sync.paused.store(mute, Ordering::Relaxed);
+        if mute {
+            // Keep draining the secure stream instead of backing it up.
+            continue;
+        }
+        // A timestamp-aware server prefixes every record with LGXA, the
+        // u64 LE timestamp in microseconds and the u32 LE PCM length. A
+        // plain PCM record from an old server is played without sync.
+        // A FLAC record carries one self-contained frame: decode it and
+        // hand the PCM to the ring with the same timestamp path as LGXA.
+        if chunk.len() >= 16 && &chunk[..4] == FLAC_MAGIC {
+            let ts = u64::from_le_bytes(chunk[4..12].try_into().unwrap());
+            let len = u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as usize;
+            if len > 0 && 16 + len == chunk.len() {
+                if let Some(pcm) = decode_flac(&chunk[16..]) {
+                    let pushed = audio_tx.push_slice(&pcm);
+                    if pushed > 0 && ts != 0 {
+                        if !logged_sync {
+                            logged_sync = true;
+                            eprintln!("lgx-client: audio A/V timestamps enabled (FLAC)");
+                        }
+                        if let Ok(mut timeline) = timeline.lock() {
+                            timeline.push(ts, pushed);
+                        }
+                    }
+                    total += chunk.len() as u64;
+                    if last.elapsed() >= Duration::from_secs(5) {
+                        let missed = underruns.swap(0, Ordering::Relaxed);
+                        eprintln!(
+                            "lgx-client: audio {:.1} KiB/s on the wire, {missed} underrun(s)",
+                            total as f64 / 1024.0 / last.elapsed().as_secs_f64()
+                        );
+                        total = 0;
+                        last = Instant::now();
+                    }
+                    continue;
+                }
+            }
+        }
+        let (ts_us, pcm) = if chunk.len() >= 16 && &chunk[..4] == AUDIO_MAGIC {
+            let ts = u64::from_le_bytes(chunk[4..12].try_into().unwrap());
+            let len = u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as usize;
+            if len > 0 && len.is_multiple_of(4) && 16 + len == chunk.len() {
+                (ts, &chunk[16..])
+            } else {
+                (0, &chunk[..])
+            }
+        } else {
+            (0, &chunk[..])
+        };
+        let pushed = audio_tx.push_slice(pcm);
+        if pushed > 0 && ts_us != 0 {
+            if !logged_sync {
+                logged_sync = true;
+                eprintln!("lgx-client: audio A/V timestamps enabled");
+            }
+            if let Ok(mut timeline) = timeline.lock() {
+                timeline.push(ts_us, pushed);
+            }
+        }
+        total += chunk.len() as u64;
+        if last.elapsed() >= Duration::from_secs(5) {
+            // Underruns are the audible kind of quality problem; surface
+            // them instead of hiding the gaps as silence. The rate is what
+            // arrives on the wire, so FLAC and PCM can be compared.
+            let missed = underruns.swap(0, Ordering::Relaxed);
+            eprintln!(
+                "lgx-client: audio {:.1} KiB/s on the wire, {missed} underrun(s)",
+                total as f64 / 1024.0 / last.elapsed().as_secs_f64()
+            );
+            total = 0;
+            last = Instant::now();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux(
     addr: &str,
     client_id: &str,
     token: &str,
@@ -378,122 +531,153 @@ pub fn run(
 ) -> std::io::Result<()> {
     let app_name = format!("lgx - {client_id}");
     let media_name = format!("lgx audio ({client_id})");
-    let (mut audio_tx, quit, handle, paused, underruns, ready, timeline) =
+    let (audio_tx, quit, handle, paused, underruns, ready, timeline) =
         spawn_playback(&app_name, &media_name, sync.clone())?;
-    // Connect the audio socket only after the playback stream is streaming.
-    // Otherwise the server can send hundreds of milliseconds of audio while
-    // the stream is still linking, and that backlog becomes permanent
-    // latency in the ring buffer.
-    let _ = ready.recv_timeout(Duration::from_secs(2));
-
-    let result = (|| -> std::io::Result<()> {
-        let stream = TcpStream::connect(addr)?;
-        // Audio is many small records; Nagle would batch them and add tens
-        // of milliseconds of jitter, which is audible as clipped syllables.
-        let _ = stream.set_nodelay(true);
-        let secure = secure::client_handshake_id(stream, client_id, token)?;
-        secure.send_bytes(token.as_bytes())?;
-        // Opt in to the timestamped LGXA records. An old server ignores this
-        // frame (it is client -> server, so it cannot corrupt playback) and
-        // keeps sending raw PCM, which the parser below still accepts.
-        secure.send_msg(Msg::new(msg::AUDIO_SYNC, 0, 0, 0), &[])?;
-        // Ask for lossless FLAC records. A server that predates them ignores
-        // this frame and keeps sending LGXA PCM, which the parser below still
-        // accepts.
-        secure.send_msg(Msg::new(msg::AUDIO_FLAC, 0, 0, 0), &[])?;
-
-        let mut total = 0u64;
-        let mut last = Instant::now();
-        let mut logged_sync = false;
-        loop {
-            let chunk = match secure.recv_bytes() {
-                Ok(chunk) => chunk,
-                Err(e) => break Err(e),
-            };
-            if chunk.is_empty() {
-                break Ok(());
-            }
-            let mute = mute_unfocused.load(Ordering::Relaxed) && !focus.load(Ordering::Relaxed);
-            paused.store(mute, Ordering::Relaxed);
-            sync.paused.store(mute, Ordering::Relaxed);
-            if mute {
-                // Keep draining the secure stream instead of backing it up.
-                continue;
-            }
-            // A timestamp-aware server prefixes every record with LGXA, the
-            // u64 LE timestamp in microseconds and the u32 LE PCM length. A
-            // plain PCM record from an old server is played without sync.
-            // A FLAC record carries one self-contained frame: decode it and
-            // hand the PCM to the ring with the same timestamp path as LGXA.
-            if chunk.len() >= 16 && &chunk[..4] == FLAC_MAGIC {
-                let ts = u64::from_le_bytes(chunk[4..12].try_into().unwrap());
-                let len = u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as usize;
-                if len > 0 && 16 + len == chunk.len() {
-                    if let Some(pcm) = decode_flac(&chunk[16..]) {
-                        let pushed = audio_tx.push_slice(&pcm);
-                        if pushed > 0 && ts != 0 {
-                            if !logged_sync {
-                                logged_sync = true;
-                                eprintln!("lgx-client: audio A/V timestamps enabled (FLAC)");
-                            }
-                            if let Ok(mut timeline) = timeline.lock() {
-                                timeline.push(ts, pushed);
-                            }
-                        }
-                        total += chunk.len() as u64;
-                        if last.elapsed() >= Duration::from_secs(5) {
-                            let missed = underruns.swap(0, Ordering::Relaxed);
-                            eprintln!(
-                                "lgx-client: audio {:.1} KiB/s on the wire, {missed} underrun(s)",
-                                total as f64 / 1024.0 / last.elapsed().as_secs_f64()
-                            );
-                            total = 0;
-                            last = Instant::now();
-                        }
-                        continue;
-                    }
-                }
-            }
-            let (ts_us, pcm) = if chunk.len() >= 16 && &chunk[..4] == AUDIO_MAGIC {
-                let ts = u64::from_le_bytes(chunk[4..12].try_into().unwrap());
-                let len = u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as usize;
-                if len > 0 && len.is_multiple_of(4) && 16 + len == chunk.len() {
-                    (ts, &chunk[16..])
-                } else {
-                    (0, &chunk[..])
-                }
-            } else {
-                (0, &chunk[..])
-            };
-            let pushed = audio_tx.push_slice(pcm);
-            if pushed > 0 && ts_us != 0 {
-                if !logged_sync {
-                    logged_sync = true;
-                    eprintln!("lgx-client: audio A/V timestamps enabled");
-                }
-                if let Ok(mut timeline) = timeline.lock() {
-                    timeline.push(ts_us, pushed);
-                }
-            }
-            total += chunk.len() as u64;
-            if last.elapsed() >= Duration::from_secs(5) {
-                // Underruns are the audible kind of quality problem; surface
-                // them instead of hiding the gaps as silence. The rate is what
-                // arrives on the wire, so FLAC and PCM can be compared.
-                let missed = underruns.swap(0, Ordering::Relaxed);
-                eprintln!(
-                    "lgx-client: audio {:.1} KiB/s on the wire, {missed} underrun(s)",
-                    total as f64 / 1024.0 / last.elapsed().as_secs_f64()
-                );
-                total = 0;
-                last = Instant::now();
-            }
-        }
-    })();
-
+    let result = network_loop(
+        addr,
+        client_id,
+        token,
+        mute_unfocused,
+        focus,
+        sync,
+        audio_tx,
+        timeline,
+        paused,
+        underruns,
+        ready,
+    );
     let _ = quit.send(());
     let _ = handle.join();
     result
+}
+
+/// SDL3 playback callback for macOS and Windows. `requested` is the number of
+/// i16 samples SDL wants for the stream's stereo 48 kHz format.
+#[cfg(not(target_os = "linux"))]
+struct SdlPlayback {
+    state: PlaybackState,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl AudioCallback<i16> for SdlPlayback {
+    fn callback(&mut self, stream: &mut AudioStream, requested: i32) {
+        let samples = requested.max(0) as usize;
+        // Stereo s16le: keep whole frames.
+        let bytes = (samples * 2) & !3;
+        let mut pcm = vec![0u8; bytes];
+        if bytes > 0 {
+            self.state.fill_output(&mut pcm);
+        }
+        let mut out = Vec::with_capacity(samples);
+        for i in (0..bytes).step_by(2) {
+            out.push(i16::from_le_bytes([pcm[i], pcm[i + 1]]));
+        }
+        out.resize(samples, 0);
+        let _ = stream.put_data_i16(&out);
+    }
+}
+
+/// Keeps the platform playback stream alive for as long as the client runs.
+/// The SDL handles are main-thread bound, so this value stays in `main`.
+pub struct Session {
+    #[cfg(target_os = "linux")]
+    _thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(not(target_os = "linux"))]
+    _stream: Option<AudioStreamWithCallback<SdlPlayback>>,
+    #[cfg(not(target_os = "linux"))]
+    _audio: Option<sdl3::AudioSubsystem>,
+}
+
+/// Start audio playback and the network reader. Must be called on the main
+/// thread, because SDL subsystem handles cannot move between threads.
+#[allow(clippy::too_many_arguments)]
+pub fn start(
+    sdl: &sdl3::Sdl,
+    addr: &str,
+    client_id: &str,
+    token: &str,
+    mute_unfocused: Arc<AtomicBool>,
+    focus: Arc<AtomicBool>,
+    sync: Arc<Sync>,
+) -> std::io::Result<Session> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = sdl;
+        let addr = addr.to_string();
+        let client_id = client_id.to_string();
+        let token = token.to_string();
+        let handle = std::thread::Builder::new()
+            .name("lgx-audio".into())
+            .spawn(move || {
+                if let Err(e) =
+                    run_linux(&addr, &client_id, &token, mute_unfocused, focus, sync)
+                {
+                    eprintln!("lgx-client: audio: {e}");
+                }
+            })?;
+        Ok(Session {
+            _thread: Some(handle),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let audio = sdl
+            .audio()
+            .map_err(|e| std::io::Error::other(format!("SDL audio: {e}")))?;
+        let ring = HeapRb::<u8>::new(RING_BYTES);
+        let (prod, cons) = ring.split();
+        let paused = Arc::new(AtomicBool::new(false));
+        let underruns = Arc::new(AtomicU64::new(0));
+        let timeline = Arc::new(Mutex::new(Timeline::default()));
+        let state = PlaybackState {
+            cons,
+            paused: paused.clone(),
+            underruns: underruns.clone(),
+            prebuffer: true,
+            timeline: timeline.clone(),
+            sync: sync.clone(),
+            pending_consumed: 0,
+        };
+        let spec = AudioSpec {
+            freq: Some(48000),
+            channels: Some(2),
+            format: Some(AudioFormat::s16_sys()),
+        };
+        let stream = audio
+            .open_playback_stream(&spec, SdlPlayback { state })
+            .map_err(|e| std::io::Error::other(format!("SDL playback: {e}")))?;
+        stream
+            .resume()
+            .map_err(|e| std::io::Error::other(format!("SDL playback resume: {e}")))?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let _ = ready_tx.send(());
+        let addr = addr.to_string();
+        let client_id = client_id.to_string();
+        let token = token.to_string();
+        std::thread::Builder::new()
+            .name("lgx-audio".into())
+            .spawn(move || {
+                if let Err(e) = network_loop(
+                    &addr,
+                    &client_id,
+                    &token,
+                    mute_unfocused,
+                    focus,
+                    sync,
+                    prod,
+                    timeline,
+                    paused,
+                    underruns,
+                    ready_rx,
+                ) {
+                    eprintln!("lgx-client: audio: {e}");
+                }
+            })?;
+        Ok(Session {
+            _stream: Some(stream),
+            _audio: Some(audio),
+        })
+    }
 }
 
 /// Decode one self-contained FLAC frame into interleaved s16le PCM.

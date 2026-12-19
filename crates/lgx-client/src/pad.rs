@@ -1,7 +1,7 @@
 //! SDL3 gamepads forwarded as compact state snapshots.
 //!
-//! Snapshots (not individual events) keep the wire format small and let the
-//! guest uinput helper stay stateless: every packet contains the full state.
+//! Snapshots (not individual events) keep the wire format small and
+//! stateless: every packet contains the full state.
 
 use sdl3::gamepad::{Axis, Button, Gamepad};
 use sdl3::GamepadSubsystem;
@@ -168,8 +168,8 @@ pub fn open_one(subsystem: &GamepadSubsystem, id: u32, slot: u8) -> Option<Pad> 
 mod tests {
     use super::*;
 
-    /// Bit order is shared with `helper/lgx-uinput.c` (`gamepad_buttons[]`);
-    /// reordering either side silently swaps buttons inside the guest.
+    /// Bit order is part of the `GAMEPAD` wire protocol; reordering it
+    /// silently swaps buttons inside a guest that understands the packet.
     #[test]
     fn button_bits_match_the_helper_table() {
         let expected = [

@@ -3,7 +3,7 @@
 // C on purpose: input injection is a plain C API, and the Swift variant tripped
 // over the Swift runtime (SIGTRAP before the first line). One AppKit call in
 // lgx-frontmost.m names the frontmost application, which function keys need
-// for direct delivery. Mirrors the shape of helper/lgx-uinput.c on Linux.
+// for direct delivery.
 //
 // One command per line on stdin:
 //   key <evdev> <0|1>      key down/up

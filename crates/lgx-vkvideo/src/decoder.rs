@@ -269,6 +269,7 @@ unsafe fn make_plain_image(
     Ok((image, mem, view))
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 unsafe fn make_export_image(
     device: &ash::Device,
     props: &vk::PhysicalDeviceMemoryProperties,

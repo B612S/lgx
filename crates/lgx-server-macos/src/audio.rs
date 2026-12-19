@@ -5,7 +5,7 @@
 //! FineTune runs, that mixer's output plus the system sound daemon, which the
 //! mixer leaves untouched), mute the local playback while the taps are being
 //! read, and write timestamped s16le 48 kHz stereo frames to stdout. This
-//! module owns the audio TCP listener, the lgx secure handshake,
+//! module owns the audio QUIC listener, the lgx secure handshake,
 //! the pipe between the helper and the client, and the timestamp framing that
 //! lets the client align audio with the video timeline.
 //!
@@ -14,21 +14,26 @@
 //! the Mac.
 
 use std::io::{self, ErrorKind, Read};
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use lgx_proto::secure::Secure;
 use lgx_proto::{msg, secure};
 
-/// One audio client at a time, like the Linux server.
+/// One audio client at a time.
 struct Slot {
     /// Incremented for every client that takes the slot, so a client thread
     /// that finishes late cannot clear the state of a newer client.
     generation: u64,
     tx: Option<SyncSender<Vec<u8>>>,
+    /// The current client's connection. QUIC peers that vanish without a
+    /// CONNECTION_CLOSE stay "connected" until the idle timeout, so a new
+    /// client replaces the previous session instead of being rejected while
+    /// the old slot is still draining.
+    secure: Option<Arc<Secure>>,
 }
 
 struct Capture {
@@ -43,19 +48,20 @@ struct State {
 }
 
 pub fn serve(addr: &str, token: String, helper: String) -> io::Result<()> {
-    let listener = TcpListener::bind(addr)?;
-    eprintln!("lgx-server-macos: audio on {addr}");
+    let listener = lgx_quic::Server::bind(addr)?;
+    eprintln!("lgx-server-macos: audio on {addr} (QUIC)");
     let state = Arc::new(State {
         slot: Mutex::new(Slot {
             generation: 0,
             tx: None,
+            secure: None,
         }),
         capture: Mutex::new(None),
         helper,
     });
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(stream) => stream,
+    loop {
+        let session = match listener.accept() {
+            Ok(session) => session,
             Err(e) => {
                 eprintln!("lgx-server-macos: audio accept: {e}");
                 continue;
@@ -66,23 +72,22 @@ pub fn serve(addr: &str, token: String, helper: String) -> io::Result<()> {
         thread::Builder::new()
             .name("lgx-audio-client".into())
             .spawn(move || {
-                if let Err(e) = handle(stream, &token, &state) {
+                if let Err(e) = handle(session, &token, &state) {
                     eprintln!("lgx-server-macos: audio client: {e}");
                 }
             })
             .ok();
     }
-    Ok(())
 }
 
 fn handle(
-    mut stream: std::net::TcpStream,
+    session: lgx_quic::Session,
     token: &str,
     state: &Arc<State>,
 ) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
+    let mut stream = session.accept_stream()?;
     let client_id = secure::server_read_id(&mut stream)?;
-    let secure = Arc::new(secure::server_handshake(stream, token)?);
+    let secure = Arc::new(secure::server_handshake(Box::new(stream), token)?);
     // The client re-sends the token inside the encrypted record layer; the
     // video port does not, but the audio port has always done this.
     let sent = secure.recv_bytes()?;
@@ -115,13 +120,15 @@ fn handle(
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
     let generation = {
         let mut slot = state.slot.lock().unwrap();
-        if slot.tx.is_some() {
-            eprintln!("lgx-server-macos: audio: too many clients");
-            secure.close();
-            return Ok(());
+        if let Some(previous) = slot.secure.take() {
+            // The old client may be a process that exited without closing its
+            // QUIC connection; drop it so its slot is released immediately.
+            eprintln!("lgx-server-macos: audio: replacing previous client");
+            previous.close();
         }
         slot.generation += 1;
         slot.tx = Some(tx);
+        slot.secure = Some(Arc::clone(&secure));
         slot.generation
     };
     eprintln!("lgx-server-macos: audio client {client_id} connected");
@@ -151,6 +158,7 @@ fn unregister(state: &Arc<State>, generation: u64) {
     let mut slot = state.slot.lock().unwrap();
     if slot.generation == generation {
         slot.tx = None;
+        slot.secure = None;
     }
     if slot.tx.is_some() {
         return;
@@ -301,8 +309,8 @@ fn stop_capture(capture: Capture) {
 
 /// Encodes 16-bit stereo chunks as single FLAC frames (`LGXF` records).
 ///
-/// This mirrors `lgx-server`'s framer: a FLAC frame is self-contained, so the
-/// client can decode each record on its own and keep the timestamp per chunk.
+/// A FLAC frame is self-contained, so the client can decode each record on its
+/// own and keep the timestamp per chunk.
 struct FlacFramer {
     config: flacenc::error::Verified<flacenc::config::Encoder>,
     info: flacenc::component::StreamInfo,

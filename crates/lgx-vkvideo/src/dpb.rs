@@ -99,8 +99,8 @@ mod tests {
             dpb.commit(slot, poc);
         }
         let mut held = held_none();
-        for slot in 0..SLOTS - 1 {
-            held[slot] = true;
+        for slot in held.iter_mut().take(SLOTS - 1) {
+            *slot = true;
         }
         assert_eq!(dpb.choose(&[], &held), Some(SLOTS - 1));
         // Every slot held -> no choice, so the caller has to wait.

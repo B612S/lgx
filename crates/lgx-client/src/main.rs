@@ -1,9 +1,11 @@
-//! lgx-client: hardware HEVC decoding and zero-copy presentation.
+//! lgx-client: cross-platform hardware HEVC decoding and Vulkan presentation.
 //!
-//! The decoder runs in-process. VAAPI frames are exported as dma-bufs and
-//! imported into the GL context; CUDA/NVDEC frames are exported too when the
-//! driver allows it, otherwise they are downloaded as NV12 and uploaded.
-//! Only the newest frame is kept, so a slow display never builds a queue.
+//! The decoder runs in-process. On Linux, VAAPI frames can be exported as
+//! dma-bufs and imported into the Vulkan renderer; CUDA/NVDEC frames, and the
+//! VideoToolbox and D3D11VA frames used on macOS and Windows, are downloaded as
+//! NV12 and uploaded. Only the newest frame is kept, so a slow display never
+//! builds a queue. Window, input and gamepads come from SDL3; audio is native
+//! PipeWire on Linux and SDL3 on macOS/Windows.
 
 mod audio;
 mod clip;
@@ -11,17 +13,21 @@ mod config;
 mod dec;
 mod vk;
 mod hid;
+#[cfg(target_os = "linux")]
 mod inhibit;
 mod instance;
 mod net;
 mod pad;
 mod pair;
 mod osd;
+mod platform;
+#[cfg(target_os = "linux")]
 mod protocols;
 mod reconnect_ui;
 mod resize_ui;
 
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -167,7 +173,7 @@ fn parse_args() -> Result<Args, String> {
                 println!(
                     "lgx-client [NAME] [--connect HOST:PORT] [--token T] [--size WxH]\n\
                      \x20          NAME selects the [NAME] section in client.conf\n\
-                     \x20          [--decoder auto|cuda|vaapi|vulkan|software]\n\
+                     \x20          [--decoder auto|vulkan|cuda|vaapi|videotoolbox|d3d11|software]\n\
                      \x20          [--cursor-grab|--no-cursor-grab] [--fullscreen|--windowed]\n\
                      \x20          [--vsync] [--audio] [--audio-connect ADDR]\n\
                      \x20          [--gamepads|--no-gamepads] [--no-reconnect]\n\
@@ -201,10 +207,12 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+#[cfg(target_os = "linux")]
 struct Keyboard {
     state: xkbcommon::xkb::State,
 }
 
+#[cfg(target_os = "linux")]
 impl Keyboard {
     fn new() -> Option<(Self, Vec<u8>)> {
         use xkbcommon::xkb;
@@ -227,6 +235,56 @@ impl Keyboard {
             self.state.serialize_mods(xkb::STATE_MODS_LOCKED),
             self.state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
         )
+    }
+}
+
+/// Modifier state for macOS and Windows. xkbcommon is a Linux library; the
+/// wire format only carries the evdev-style mod masks, which can be tracked
+/// from the modifier keys themselves. The macOS server ignores MODS today and
+/// resolves modifiers from the KEY stream, but keeping the state accurate
+/// keeps the client protocol-compatible with the wire framing.
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct Keyboard {
+    depressed: u32,
+    locked: u32,
+}
+
+/// evdev keycode -> xkb-style modifier mask bit (bit 0 Shift, 1 Lock,
+/// 2 Control, 3 Mod1, 4 Mod2, 5 Mod3, 6 Mod4, 7 Mod5).
+#[cfg(any(not(target_os = "linux"), test))]
+fn modifier_bit(code: u16) -> u32 {
+    match code {
+        42 | 54 => 1 << 0,   // Shift
+        58 => 1 << 1,        // Lock (Caps Lock)
+        29 | 97 => 1 << 2,   // Control
+        56 | 100 => 1 << 3,  // Mod1 (Alt / AltGr)
+        69 => 1 << 4,        // Mod2 (Num Lock)
+        70 => 1 << 5,        // Mod3 (Scroll Lock)
+        125 | 126 => 1 << 6, // Mod4 (Meta / Windows / Command)
+        _ => 0,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Keyboard {
+    fn new() -> Option<(Self, Vec<u8>)> {
+        Some((Self::default(), Vec::new()))
+    }
+
+    fn update(&mut self, code: u32, down: bool) -> (u32, u32, u32, u32) {
+        let bit = modifier_bit(code as u16);
+        if bit != 0 {
+            if down {
+                self.depressed |= bit;
+            } else {
+                self.depressed &= !bit;
+            }
+            if code == 58 && down {
+                self.locked ^= 1 << 1;
+            }
+        }
+        (self.depressed, 0, self.locked, 0)
     }
 }
 
@@ -268,6 +326,8 @@ fn backends(spec: &str, gl_renderer: &str, video: bool) -> Vec<Backend> {
         "vaapi" => vec![Backend::Vaapi, Backend::Software],
         "cuda" | "nvidia" | "nvdec" => vec![Backend::Cuda, Backend::Software],
         "vulkan" | "vkvideo" => vec![Backend::Vulkan, Backend::Software],
+        "videotoolbox" | "vt" => vec![Backend::VideoToolbox, Backend::Software],
+        "d3d11" | "d3d11va" => vec![Backend::D3d11va, Backend::Software],
         _ => {
             let mut list = Vec::new();
             if video {
@@ -288,10 +348,23 @@ fn backends(spec: &str, gl_renderer: &str, video: bool) -> Vec<Backend> {
 fn explicit_decoder(spec: &str) -> bool {
     matches!(
         spec,
-        "software" | "none" | "sw" | "vaapi" | "cuda" | "nvidia" | "nvdec" | "vulkan" | "vkvideo"
+        "software"
+            | "none"
+            | "sw"
+            | "vaapi"
+            | "cuda"
+            | "nvidia"
+            | "nvdec"
+            | "vulkan"
+            | "vkvideo"
+            | "videotoolbox"
+            | "vt"
+            | "d3d11"
+            | "d3d11va"
     )
 }
 
+#[cfg(target_os = "linux")]
 fn map_decoder(b: lgx_caps::DecodeBackend) -> Backend {
     match b {
         lgx_caps::DecodeBackend::Vulkan => Backend::Vulkan,
@@ -303,6 +376,7 @@ fn map_decoder(b: lgx_caps::DecodeBackend) -> Backend {
 
 /// Capability-driven decoder order. `renderer_name` is `None` in headless mode,
 /// where there is no Vulkan device to match against the DRM nodes.
+#[cfg(target_os = "linux")]
 fn detect_decoders(renderer_name: Option<&str>) -> Vec<Backend> {
     let nodes = lgx_caps::drm_nodes();
     let va: Vec<lgx_caps::VaCaps> = nodes
@@ -355,6 +429,68 @@ fn detect_decoders(renderer_name: Option<&str>) -> Vec<Backend> {
     if order.is_empty() {
         order.push(Backend::Software);
     }
+    let names: Vec<&str> = order.iter().map(|b| b.name()).collect();
+    eprintln!("lgx-client: decoder plan: {}", names.join(" -> "));
+    order
+}
+
+/// macOS decoder order: native Vulkan Video when the driver actually
+/// advertises H.265 decode (uncommon through MoltenVK), then the native
+/// VideoToolbox path, then software.
+#[cfg(target_os = "macos")]
+fn detect_decoders(renderer_name: Option<&str>) -> Vec<Backend> {
+    let devices = lgx_caps::vulkan_devices().unwrap_or_default();
+    let info = renderer_name.and_then(|n| devices.iter().find(|d| d.name == n));
+    if let Some(info) = info {
+        eprintln!(
+            "lgx-client: GPU {} ({}, video decode {})",
+            info.name,
+            if info.driver.is_empty() { "unknown" } else { &info.driver },
+            if info.video_decode_h265 { "yes" } else { "no" },
+        );
+    }
+    let mut order = Vec::new();
+    if info.is_some_and(|i| i.video_decode_h265) {
+        order.push(Backend::Vulkan);
+    }
+    order.push(Backend::VideoToolbox);
+    order.push(Backend::Software);
+    let names: Vec<&str> = order.iter().map(|b| b.name()).collect();
+    eprintln!("lgx-client: decoder plan: {}", names.join(" -> "));
+    order
+}
+
+/// Windows decoder order: native Vulkan Video when advertised, CUDA/NVDEC on
+/// NVIDIA (the renderer name is the only vendor hint available headless), then
+/// D3D11VA for Intel and AMD, then software.
+#[cfg(target_os = "windows")]
+fn detect_decoders(renderer_name: Option<&str>) -> Vec<Backend> {
+    let devices = lgx_caps::vulkan_devices().unwrap_or_default();
+    let info = renderer_name.and_then(|n| devices.iter().find(|d| d.name == n));
+    if let Some(info) = info {
+        eprintln!(
+            "lgx-client: GPU {} ({}, video decode {})",
+            info.name,
+            if info.driver.is_empty() { "unknown" } else { &info.driver },
+            if info.video_decode_h265 { "yes" } else { "no" },
+        );
+    }
+    let nvidia = info.is_some_and(|i| {
+        i.name.to_ascii_lowercase().contains("nvidia")
+            || i.driver.to_ascii_lowercase().contains("nvidia")
+    });
+    let mut order = Vec::new();
+    if info.is_some_and(|i| i.video_decode_h265) {
+        order.push(Backend::Vulkan);
+    }
+    if nvidia {
+        order.push(Backend::Cuda);
+        order.push(Backend::D3d11va);
+    } else {
+        order.push(Backend::D3d11va);
+        order.push(Backend::Cuda);
+    }
+    order.push(Backend::Software);
     let names: Vec<&str> = order.iter().map(|b| b.name()).collect();
     eprintln!("lgx-client: decoder plan: {}", names.join(" -> "));
     order
@@ -793,28 +929,36 @@ fn main() {
         eprintln!("lgx-client: clipboard forwarding disabled");
     }
 
+    // SDL is initialized early on every platform: macOS and Windows open the
+    // playback stream through SDL on the main thread, and the video window
+    // reuses the same context below.
+    let sdl = sdl3::init().expect("SDL");
+
     let audio_focus = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mute_unfocused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(s.mute_unfocused));
     // Shared A/V clock; the video presenter waits for the audio timeline to
     // reach each frame's capture timestamp. It stays inactive when audio is
     // disabled or the server does not timestamp its packets.
     let av_sync = audio::Sync::new();
-    if s.audio {
-        let addr = audio_addr;
-        let token = token.clone();
-        let client_id = s.client_id.clone();
-        let focus = audio_focus.clone();
-        let mute = mute_unfocused.clone();
-        let sync = av_sync.clone();
-        std::thread::Builder::new()
-            .name("lgx-audio".into())
-            .spawn(move || {
-                if let Err(e) = audio::run(&addr, &client_id, &token, mute, focus, sync) {
-                    eprintln!("lgx-client: audio: {e}");
-                }
-            })
-            .ok();
-    }
+    let _audio = if s.audio {
+        match audio::start(
+            &sdl,
+            &audio_addr,
+            &s.client_id,
+            &token,
+            mute_unfocused.clone(),
+            audio_focus.clone(),
+            av_sync.clone(),
+        ) {
+            Ok(session) => Some(session),
+            Err(e) => {
+                eprintln!("lgx-client: audio: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let session_started = Instant::now();
     let deadline = args.bench.map(|secs| Instant::now() + Duration::from_secs_f64(secs));
@@ -838,14 +982,13 @@ fn main() {
             sink.clone(),
             None,
         );
-        conn.ask_video_udp();
+        conn.ask_video_ready();
         run_headless(sink, &conn, args.screenshot.take(), deadline, max_frames);
         conn.close();
         let _ = decoder.join();
         return;
     }
 
-    let sdl = sdl3::init().expect("SDL");
     let video = sdl.video().expect("SDL video");
     // Do not set SDL_MOUSE_FOCUS_CLICKTHROUGH: the click that focuses the
     // window must only focus it. Otherwise hovering a guest button and then
@@ -901,8 +1044,11 @@ fn main() {
     } else {
         detect_decoders(Some(renderer.device_name()))
     };
+    // The native decoder supports CPU readback on drivers without dma-buf
+    // export. Linux keeps the stricter zero-copy gate; macOS and Windows use
+    // the native Vulkan decoder whenever the driver offers a video queue.
     let native_ok = renderer.video_decode_queue().is_some()
-        && renderer.can_import_dmabuf()
+        && (renderer.can_import_dmabuf() || !cfg!(target_os = "linux"))
         && (s.decoder.is_empty() || s.decoder == "default" || s.decoder == "vulkan")
         && args.screenshot.is_none()
         && !matches!(
@@ -954,7 +1100,7 @@ fn main() {
         sink.clone(),
         wake,
     );
-    conn.ask_video_udp();
+    conn.ask_video_ready();
 
     let gamepad_subsystem = if s.gamepads {
         sdl.gamepad().ok()
@@ -994,7 +1140,7 @@ fn main() {
                         stalled += 1;
                         if stalled >= 3 {
                             eprintln!("lgx-client: UI stalled for 3 s, closing");
-                            unsafe { libc::_exit(2) };
+                            crate::platform::exit_now(2);
                         }
                     } else {
                         stalled = 0;
@@ -1005,17 +1151,24 @@ fn main() {
             .ok();
     }
 
-    let wm = unsafe { wayland_window(&window) };
-    let _inhibitor: Option<inhibit::Guard> = match wm {
-        Some((display, surface)) => match unsafe { inhibit::install(display, surface) } {
-            Ok(g) => Some(g),
-            Err(e) => {
-                eprintln!("lgx-client: keyboard shortcuts inhibitor: {e}");
-                None
-            }
-        },
-        None => None,
+    #[cfg(target_os = "linux")]
+    let _inhibitor: Option<inhibit::Guard> = {
+        let wm = unsafe { wayland_window(&window) };
+        match wm {
+            Some((display, surface)) => match unsafe { inhibit::install(display, surface) } {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    eprintln!("lgx-client: keyboard shortcuts inhibitor: {e}");
+                    None
+                }
+            },
+            None => None,
+        }
     };
+    // SDL blocks the screen saver through the native APIs on macOS/Windows
+    // while the video plays. Linux uses the Wayland shortcut inhibitor above.
+    #[cfg(not(target_os = "linux"))]
+    video.disable_screen_saver();
 
     let mut img_size = (hello.width, hello.height);
     // The size the window was sized for; a RESIZE compares against this, not
@@ -1694,6 +1847,8 @@ fn main() {
             );
             std::process::exit(1);
         }
+        #[cfg(not(unix))]
+        drop(_instance);
         reconnect_exec(attempt);
     }
 }
@@ -1716,6 +1871,7 @@ fn reconnect_delay(attempt: u32) -> Duration {
 
 /// `attempt` is the number of failed attempts so far. The new process will
 /// increment it before showing its first reconnect dialog.
+#[cfg(unix)]
 fn reconnect_exec(attempt: u32) -> ! {
     eprintln!(
         "lgx-client: restarting session for reconnect (attempt {}/{MAX_RECONNECT_ATTEMPTS})",
@@ -1737,6 +1893,35 @@ fn reconnect_exec(attempt: u32) -> ! {
     std::process::exit(1);
 }
 
+/// Windows has no `exec`: start the replacement process and exit so it can
+/// take the instance lock. The caller drops the old lock beforehand.
+#[cfg(not(unix))]
+fn reconnect_exec(attempt: u32) -> ! {
+    eprintln!(
+        "lgx-client: restarting session for reconnect (attempt {}/{MAX_RECONNECT_ATTEMPTS})",
+        attempt + 1
+    );
+    let exe = match std::env::current_exe() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("lgx-client: cannot find own executable: {e}");
+            std::process::exit(1);
+        }
+    };
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match Command::new(exe)
+        .args(args)
+        .env(RECONNECT_ATTEMPT_ENV, attempt.to_string())
+        .spawn()
+    {
+        Ok(_) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("lgx-client: cannot restart for reconnect: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn toggle_fullscreen(window: &mut sdl3::video::Window) {
     let full = window.fullscreen_state();
     let now_full = full != sdl3::video::FullscreenType::Off;
@@ -1744,6 +1929,7 @@ fn toggle_fullscreen(window: &mut sdl3::video::Window) {
 }
 
 /// Process CPU time in clock ticks (utime + stime from /proc/self/stat).
+#[cfg(target_os = "linux")]
 fn cpu_ticks() -> Option<u64> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     // The comm field may contain spaces and parentheses; everything after the
@@ -1756,9 +1942,58 @@ fn cpu_ticks() -> Option<u64> {
     Some(utime + stime)
 }
 
+#[cfg(target_os = "linux")]
 fn clock_ticks_per_second() -> f64 {
     let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if tck > 0 { tck as f64 } else { 100.0 }
+}
+
+/// Process CPU time in microseconds from `getrusage` on macOS and other Unix
+/// systems that do not expose `/proc/self/stat`.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn cpu_ticks() -> Option<u64> {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return None;
+    }
+    let user = usage.ru_utime.tv_sec as u64 * 1_000_000 + usage.ru_utime.tv_usec as u64;
+    let system = usage.ru_stime.tv_sec as u64 * 1_000_000 + usage.ru_stime.tv_usec as u64;
+    Some(user + system)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn clock_ticks_per_second() -> f64 {
+    1_000_000.0
+}
+
+/// Process CPU time in 100 ns units from `GetProcessTimes`.
+#[cfg(windows)]
+fn cpu_ticks() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut create = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut create,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let filetime = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    Some(filetime(kernel) + filetime(user))
+}
+
+#[cfg(windows)]
+fn clock_ticks_per_second() -> f64 {
+    10_000_000.0
 }
 
 fn split_host_port(addr: &str) -> (String, Option<u16>) {
@@ -1916,6 +2151,7 @@ fn run_headless(
     }
     }
 
+#[cfg(target_os = "linux")]
 unsafe fn wayland_window(
     window: &sdl3::video::Window,
 ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void)> {
@@ -1985,6 +2221,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modifier_bits_follow_the_xkb_mod_masks() {
+        assert_eq!(modifier_bit(42), 1 << 0);
+        assert_eq!(modifier_bit(54), 1 << 0);
+        assert_eq!(modifier_bit(58), 1 << 1);
+        assert_eq!(modifier_bit(29), 1 << 2);
+        assert_eq!(modifier_bit(97), 1 << 2);
+        assert_eq!(modifier_bit(56), 1 << 3);
+        assert_eq!(modifier_bit(125), 1 << 6);
+        assert_eq!(modifier_bit(126), 1 << 6);
+        assert_eq!(modifier_bit(30), 0);
+    }
+
+    #[test]
     fn reconnect_backoff_is_bounded() {
         assert_eq!(reconnect_delay(1), Duration::from_secs(1));
         assert_eq!(reconnect_delay(2), Duration::from_secs(2));
@@ -1994,15 +2243,16 @@ mod tests {
 
     #[test]
     fn cpu_ticks_track_real_cpu_time() {
-        let before = cpu_ticks().expect("/proc/self/stat must be readable on Linux");
+        let before = cpu_ticks().expect("process CPU time must be readable");
         let mut acc = 0u64;
         for i in 0..2_000_000u64 {
             acc = acc.wrapping_add(i);
         }
         std::hint::black_box(acc);
-        let after = cpu_ticks().expect("/proc/self/stat must be readable on Linux");
-        // A misparsed field (starttime, rss, ...) would be far outside this.
-        assert!(before < 3600 * 100, "cpu ticks look misparsed: {before}");
+        let after = cpu_ticks().expect("process CPU time must be readable");
+        // A misparsed field (starttime, rss, ...) would be far outside an hour.
+        let seconds = before as f64 / clock_ticks_per_second();
+        assert!(seconds < 3600.0, "cpu time looks misparsed: {seconds} s");
         assert!(after >= before, "cpu ticks must not go backwards");
     }
 

@@ -1,8 +1,7 @@
-//! End-to-end transport tests: the public client-id frame, the X25519/GCM
-//! handshake and the record layer over real loopback sockets.
+//! Secure record-layer tests: the public client-id frame, the X25519/GCM
+//! handshake and the record layer over the test-only in-memory transport.
 
 use std::io::Write;
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -77,9 +76,9 @@ fn message_payloads_survive_the_chunked_path() {
 #[test]
 fn recv_msg_raw_keeps_the_header_in_front() {
     let (client, server) = handshake_pair(None, TOKEN);
-    client.send_msg(Msg::new(msg::VIDEO, 0, 4, 0), b"data").unwrap();
+    client.send_msg(Msg::new(msg::CLIP_DATA, 0, 4, 0), b"data").unwrap();
     let (m, raw) = server.recv_msg_raw().unwrap();
-    assert_eq!((m.typ, m.a), (msg::VIDEO, 4));
+    assert_eq!((m.typ, m.a), (msg::CLIP_DATA, 4));
     assert_eq!(raw.len(), MSG_HEADER + 4);
     assert_eq!(&raw[..MSG_HEADER], &m.to_bytes()[..]);
     assert_eq!(&raw[MSG_HEADER..], b"data");
@@ -155,7 +154,7 @@ fn client_ids_are_checked_before_the_handshake() {
     let long = "a".repeat(129);
     for bad in ["", "with space", "line\nbreak", "é", long.as_str()] {
         let (stream, _server) = raw_pair();
-        let err = match secure::client_handshake_id(stream, bad, TOKEN) {
+        let err = match secure::client_handshake_id(Box::new(stream), bad, TOKEN) {
             Ok(_) => panic!("id {bad:?} was accepted"),
             Err(err) => err,
         };
@@ -186,25 +185,22 @@ fn incomplete_handshakes_are_rejected() {
     // A valid frame length followed by garbage, not the LGX1 magic.
     client.write_all(&72u32.to_le_bytes()).unwrap();
     client.write_all(&[0u8; 72]).unwrap();
-    assert!(secure::server_handshake(server, TOKEN).is_err());
+    assert!(secure::server_handshake(Box::new(server), TOKEN).is_err());
 
     let (mut client, server) = raw_pair();
     client.write_all(&0u32.to_le_bytes()).unwrap();
-    assert!(secure::server_handshake(server, TOKEN).is_err());
+    assert!(secure::server_handshake(Box::new(server), TOKEN).is_err());
 }
 
 #[test]
 fn the_token_never_appears_in_the_client_hello() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (client_stream, mut stream) = raw_pair();
     let token = "the-secret-token-value";
     let client = thread::spawn(move || {
-        let stream = TcpStream::connect(addr).unwrap();
         // The server reads the hello and drops the connection, so the client
         // handshake ends with an error; that is expected here.
-        let _ = secure::client_handshake(stream, token);
+        let _ = secure::client_handshake(Box::new(client_stream), token);
     });
-    let (mut stream, _) = listener.accept().unwrap();
     let mut len = [0u8; 4];
     std::io::Read::read_exact(&mut stream, &mut len).unwrap();
     let mut frame = vec![0u8; u32::from_le_bytes(len) as usize];
@@ -229,7 +225,7 @@ fn a_tampered_ciphertext_byte_is_rejected() {
 fn messages_with_a_bad_length_are_rejected() {
     let (client, server) = handshake_pair(None, TOKEN);
     // Header claims a 5-byte payload, but the record holds only the header.
-    client.send_bytes(&Msg::new(msg::VIDEO, 0, 5, 0).to_bytes()).unwrap();
+    client.send_bytes(&Msg::new(msg::CLIP_DATA, 0, 5, 0).to_bytes()).unwrap();
     assert!(server.recv_msg().is_err());
 }
 

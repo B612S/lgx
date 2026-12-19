@@ -20,10 +20,6 @@ name = "secure"
 path = "secure.rs"
 
 [[test]]
-name = "server"
-path = "server.rs"
-
-[[test]]
 name = "client"
 path = "client.rs"
 
@@ -31,7 +27,11 @@ path = "client.rs"
 name = "e2e"
 path = "e2e.rs"
 
+[[test]]
+name = "quic"
+path = "quic.rs"
+
 [dependencies]
-lgx-proto = { path = "../crates/lgx-proto" }
-lgx-server = { path = "../crates/lgx-server" }
+lgx-proto = { path = "../crates/lgx-proto", features = ["test-transport"] }
+lgx-quic = { path = "../crates/lgx-quic" }
 lgx-client = { path = "../crates/lgx-client" }

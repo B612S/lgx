@@ -1,9 +1,8 @@
-//! VAAPI capabilities, probed through `libva` loaded at runtime.
+//! VAAPI decode capabilities, probed through `libva` loaded at runtime.
 //!
-//! libva is dlopen'ed on purpose: a client may be built and run on a machine
-//! without any VAAPI driver and must still fall back to software decoding, and
-//! the server should be able to report "VAAPI unavailable" instead of failing
-//! to start. Nothing here links against libva at build time.
+//! libva is dlopen'ed on purpose: the client may be built and run on a machine
+//! without any VAAPI driver and must still fall back to software decoding.
+//! Nothing here links against libva at build time.
 
 use std::ffi::{CStr, CString};
 use std::os::fd::AsRawFd;
@@ -16,11 +15,7 @@ use crate::drm::DrmNode;
 // VAAPI constants from va/va.h. They are part of the ABI and never change.
 const VA_PROFILE_HEVC_MAIN: i32 = 17;
 const VA_PROFILE_HEVC_MAIN10: i32 = 18;
-const VA_PROFILE_NONE: i32 = -1;
 const VA_ENTRYPOINT_VLD: i32 = 1;
-const VA_ENTRYPOINT_ENC_SLICE: i32 = 6;
-const VA_ENTRYPOINT_ENC_SLICE_LP: i32 = 8;
-const VA_ENTRYPOINT_VIDEO_PROC: i32 = 10;
 
 const MAX_PROFILES: usize = 128;
 const MAX_ENTRYPOINTS: usize = 64;
@@ -106,14 +101,6 @@ pub struct VaCaps {
     pub hevc_decode: bool,
     /// HEVC Main 10-bit decode in hardware.
     pub hevc_decode_10: bool,
-    /// HEVC Main encode in hardware (regular slice or low-power VDENC).
-    pub hevc_encode: bool,
-    /// HEVC Main low-power encode entry point (Intel VDENC). Encoding also
-    /// works without it; the flag only tells the helper which mode to request.
-    pub hevc_encode_low_power: bool,
-    /// A video-processing entry point exists somewhere in this driver.
-    /// Whether a specific RGB format can be imported still has to be tried.
-    pub vpp: bool,
 }
 
 impl VaCaps {
@@ -184,9 +171,6 @@ unsafe fn read_caps(lib: &LibVa, dpy: VaDisplay, path: &std::path::Path) -> Opti
         vendor,
         hevc_decode: false,
         hevc_decode_10: false,
-        hevc_encode: false,
-        hevc_encode_low_power: false,
-        vpp: false,
     };
     for &profile in &profiles[..num] {
         let entrypoints = entrypoints_for(lib, dpy, profile);
@@ -194,20 +178,12 @@ unsafe fn read_caps(lib: &LibVa, dpy: VaDisplay, path: &std::path::Path) -> Opti
         match profile {
             VA_PROFILE_HEVC_MAIN => {
                 caps.hevc_decode |= has(VA_ENTRYPOINT_VLD);
-                caps.hevc_encode |= has(VA_ENTRYPOINT_ENC_SLICE);
-                caps.hevc_encode_low_power |= has(VA_ENTRYPOINT_ENC_SLICE_LP);
             }
             VA_PROFILE_HEVC_MAIN10 => {
                 caps.hevc_decode_10 |= has(VA_ENTRYPOINT_VLD);
             }
             _ => {}
         }
-        caps.vpp |= has(VA_ENTRYPOINT_VIDEO_PROC);
-    }
-    // VPP is usually advertised under `VAProfileNone`, which some drivers do
-    // not list in `vaQueryConfigProfiles`. Query it explicitly.
-    if !caps.vpp {
-        caps.vpp = entrypoints_for(lib, dpy, VA_PROFILE_NONE).contains(&VA_ENTRYPOINT_VIDEO_PROC);
     }
     Some(caps)
 }
@@ -233,9 +209,6 @@ mod tests {
             vendor: v.to_string(),
             hevc_decode: true,
             hevc_decode_10: false,
-            hevc_encode: true,
-            hevc_encode_low_power: true,
-            vpp: true,
         };
         assert!(mk("Intel iHD driver for Intel(R) Gen Graphics - 24.3.4").is_intel());
         assert!(mk("Mesa Gallium driver 24.2.0 for AMD Radeon RX 7800 XT").is_amd());

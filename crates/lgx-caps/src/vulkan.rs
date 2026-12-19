@@ -1,8 +1,7 @@
 //! Vulkan physical-device capabilities.
 //!
 //! A window or surface is not needed: the client uses this before it picks a
-//! decoder, and the server uses it to know whether a GPU can import the
-//! captured dma-buf. `VK_EXT_physical_device_drm` is the key extension — it
+//! decoder. `VK_EXT_physical_device_drm` is the key Linux extension — it
 //! reports the DRM render node of each Vulkan device, which is how lgx matches
 //! a VAAPI/CUDA decoder to the renderer instead of guessing from the device
 //! name.

@@ -1,6 +1,7 @@
-//! Child-process Qt dialog for a display-mode change. The SDL/Vulkan client
-//! never links Qt; `lgx-resize-qt` shows the system-styled question and exits
-//! with 0 (change), 1 (change and save) or 2 (cancel).
+//! Child-process dialog for a display-mode change. The SDL/Vulkan client never
+//! shows it itself; the platform helper (`lgx-resize-qt` on Linux, a native
+//! helper on macOS/Windows) asks the question and exits with 0 (change),
+//! 1 (change and save) or 2 (cancel).
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -9,16 +10,35 @@ pub struct Dialog {
     child: Child,
 }
 
+fn helper_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "lgx-resize-qt"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "lgx-resize-macos"
+    }
+    #[cfg(windows)]
+    {
+        "lgx-resize.exe"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        "lgx-resize"
+    }
+}
+
 fn helper_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name("lgx-resize-qt");
+        let sibling = exe.with_file_name(helper_name());
         if sibling.is_file() {
             return Some(sibling);
         }
     }
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("lgx-resize-qt");
+        let candidate = dir.join(helper_name());
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -31,12 +51,15 @@ impl Dialog {
         let helper = match helper_path() {
             Some(p) => p,
             None => {
-                eprintln!("lgx-client: display dialog not found (lgx-resize-qt)");
+                eprintln!(
+                    "lgx-client: display dialog not found ({})",
+                    helper_name()
+                );
                 return None;
             }
         };
-        let child = match Command::new(&helper)
-            .arg("--name")
+        let mut cmd = Command::new(&helper);
+        cmd.arg("--name")
             .arg(name)
             .arg("--old")
             .arg(old)
@@ -44,9 +67,9 @@ impl Dialog {
             .arg(new)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        crate::platform::hide_console(&mut cmd);
+        let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!(

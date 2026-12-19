@@ -2,14 +2,20 @@
 //! `OsdToast.qml`: 40 px tall, 8 px radius, translucent theme background,
 //! a 20% text-colored border, 16 px centered text, top-center of the window.
 //!
-//! Text is rendered by FreeType with the system fontconfig hinting style
-//! (hintslight), which is much closer to Qt/KDE than a pure-Rust rasterizer.
+//! On Linux the text is rendered by FreeType with the system fontconfig
+//! hinting style (hintslight), which is much closer to Qt/KDE than a pure-Rust
+//! rasterizer. macOS and Windows use the pure-Rust `fontdue` rasterizer with
+//! the system font, so the client needs no extra native font libraries there.
 
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::OnceLock;
 
+#[cfg(target_os = "linux")]
+use std::process::Command;
+
+#[cfg(target_os = "linux")]
 use freetype::face::LoadFlag;
+#[cfg(target_os = "linux")]
 use freetype::{Face, Library};
 
 const CARD_H: u32 = 40;
@@ -17,6 +23,7 @@ const PAD_X: u32 = 16;
 const DEFAULT_POINT_SIZE: f32 = 10.0;
 const RADIUS: f32 = 8.0;
 
+#[cfg(target_os = "linux")]
 const FALLBACK_FONTS: &[&str] = &[
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -50,6 +57,17 @@ pub struct Atlas {
     pub rgba: Vec<u8>,
 }
 
+/// One rasterized glyph in top-down row order.
+struct Glyph {
+    advance: i32,
+    left: i32,
+    top: i32,
+    width: u32,
+    rows: u32,
+    bitmap: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
 struct SystemFont {
     _library: Library,
     face: Face,
@@ -57,6 +75,7 @@ struct SystemFont {
     hint_flags: LoadFlag,
 }
 
+#[cfg(target_os = "linux")]
 fn kdeglobals_font() -> Option<(String, f32)> {
     let mut paths = Vec::new();
     if let Some(base) = std::env::var_os("XDG_CONFIG_HOME") {
@@ -95,6 +114,7 @@ fn kdeglobals_font() -> Option<(String, f32)> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn fc_match(pattern: &str) -> Option<PathBuf> {
     let output = Command::new("fc-match")
         .args(["-f", "%{file}", pattern])
@@ -112,6 +132,7 @@ fn fc_match(pattern: &str) -> Option<PathBuf> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fc_attr(pattern: &str, format: &str) -> Option<String> {
     let output = Command::new("fc-match")
         .args(["-f", format, pattern])
@@ -123,6 +144,7 @@ fn fc_attr(pattern: &str, format: &str) -> Option<String> {
     String::from_utf8(output.stdout).ok().map(|s| s.trim().to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn xft_dpi() -> Option<f32> {
     let output = Command::new("xrdb").args(["-query"]).output().ok()?;
     let text = String::from_utf8(output.stdout).ok()?;
@@ -137,6 +159,7 @@ fn xft_dpi() -> Option<f32> {
 /// Everything needed to recreate the font without running fontconfig again.
 /// `fc-match`/`xrdb` subprocesses cost milliseconds; the live statistics card
 /// re-renders once per second and must not stall the presenter.
+#[cfg(target_os = "linux")]
 struct FontSpec {
     path: PathBuf,
     family: String,
@@ -145,12 +168,15 @@ struct FontSpec {
     hint_flags: LoadFlag,
 }
 
+#[cfg(target_os = "linux")]
 static FONT_SPEC: OnceLock<Option<FontSpec>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn font_spec(scale: f32) -> Option<&'static FontSpec> {
     FONT_SPEC.get_or_init(|| resolve_font_spec(scale)).as_ref()
 }
 
+#[cfg(target_os = "linux")]
 fn resolve_font_spec(scale: f32) -> Option<FontSpec> {
     let (family, point) = kdeglobals_font()
         .unwrap_or_else(|| ("sans-serif".to_string(), DEFAULT_POINT_SIZE));
@@ -193,6 +219,7 @@ fn resolve_font_spec(scale: f32) -> Option<FontSpec> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn system_font(scale: f32) -> Option<(SystemFont, String, f32)> {
     let spec = font_spec(scale)?;
     let library = Library::init().ok()?;
@@ -211,23 +238,153 @@ fn system_font(scale: f32) -> Option<(SystemFont, String, f32)> {
     ))
 }
 
-fn glyph(font: &SystemFont, ch: char, render: bool) -> (i32, i32, i32, Vec<u8>) {
+#[cfg(target_os = "linux")]
+fn glyph(font: &SystemFont, ch: char, render: bool) -> Glyph {
     let mut flags = font.hint_flags;
     if render {
         flags |= LoadFlag::RENDER;
     }
     if font.face.load_char(ch as usize, flags).is_err() {
-        return (0, 0, 0, Vec::new());
+        return Glyph { advance: 0, left: 0, top: 0, width: 0, rows: 0, bitmap: Vec::new() };
     }
     let slot = font.face.glyph();
     let advance = (slot.advance().x >> 6) as i32;
     let left = slot.bitmap_left();
     let top = slot.bitmap_top();
-    (advance, left, top, if render { slot.bitmap().buffer().to_vec() } else { Vec::new() })
+    let mut bitmap = Vec::new();
+    let mut width = 0u32;
+    let mut rows = 0u32;
+    if render {
+        let bmp = slot.bitmap();
+        width = bmp.width().max(0) as u32;
+        rows = bmp.rows().max(0) as u32;
+        let pitch = bmp.pitch();
+        let source = bmp.buffer();
+        if width > 0 && rows > 0 {
+            bitmap = Vec::with_capacity(width as usize * rows as usize);
+            for row in 0..rows as usize {
+                let start = if pitch >= 0 {
+                    row * pitch as usize
+                } else {
+                    (rows as usize - 1 - row) * (-pitch) as usize
+                };
+                bitmap.extend_from_slice(&source[start..start + width as usize]);
+            }
+        }
+    }
+    Glyph { advance, left, top, width, rows, bitmap }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct SystemFont {
+    font: fontdue::Font,
+    pixels: f32,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct FontSpec {
+    bytes: Vec<u8>,
+    family: String,
+    point: f32,
+    pixels: f32,
+}
+
+#[cfg(not(target_os = "linux"))]
+static FONT_SPEC: OnceLock<Option<FontSpec>> = OnceLock::new();
+
+#[cfg(not(target_os = "linux"))]
+fn font_spec(scale: f32) -> Option<&'static FontSpec> {
+    FONT_SPEC.get_or_init(|| resolve_font_spec(scale)).as_ref()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn font_candidates() -> Vec<(PathBuf, &'static str)> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            (
+                PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                "Arial",
+            ),
+            (
+                PathBuf::from("/System/Library/Fonts/Supplemental/Verdana.ttf"),
+                "Verdana",
+            ),
+            (
+                PathBuf::from("/System/Library/Fonts/Supplemental/Tahoma.ttf"),
+                "Tahoma",
+            ),
+            (PathBuf::from("/Library/Fonts/Arial.ttf"), "Arial"),
+        ]
+    }
+    #[cfg(windows)]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        let fonts = windir.join("Fonts");
+        vec![
+            (fonts.join("segoeui.ttf"), "Segoe UI"),
+            (fonts.join("arial.ttf"), "Arial"),
+            (fonts.join("tahoma.ttf"), "Tahoma"),
+            (fonts.join("verdana.ttf"), "Verdana"),
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_font_spec(scale: f32) -> Option<FontSpec> {
+    let point = DEFAULT_POINT_SIZE;
+    let dpi = 96.0 * scale.max(0.5);
+    let pixels = point * dpi / 72.0;
+    for (path, family) in font_candidates() {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default()).is_ok() {
+            return Some(FontSpec {
+                bytes,
+                family: family.to_string(),
+                point,
+                pixels,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_font(scale: f32) -> Option<(SystemFont, String, f32)> {
+    let spec = font_spec(scale)?;
+    let font = fontdue::Font::from_bytes(spec.bytes.as_slice(), fontdue::FontSettings::default())
+        .ok()?;
+    Some((
+        SystemFont { font, pixels: spec.pixels },
+        spec.family.clone(),
+        spec.point,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn glyph(font: &SystemFont, ch: char, render: bool) -> Glyph {
+    let (metrics, raster) = font.font.rasterize(ch, font.pixels);
+    let top = metrics.ymin + metrics.height as i32;
+    Glyph {
+        advance: metrics.advance_width.round() as i32,
+        left: metrics.xmin,
+        top,
+        width: metrics.width as u32,
+        rows: metrics.height as u32,
+        bitmap: if render { raster } else { Vec::new() },
+    }
 }
 
 fn text_width(font: &SystemFont, text: &str) -> f32 {
-    text.chars().map(|ch| glyph(font, ch, false).0 as f32).sum()
+    text.chars().map(|ch| glyph(font, ch, false).advance as f32).sum()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,27 +422,17 @@ fn draw_text(
 ) {
     let mut pen = x;
     for ch in text.chars() {
-        let (advance, left, top, bitmap) = glyph(font, ch, true);
-        if !bitmap.is_empty() {
-            let slot = font.face.glyph();
-            let bmp = slot.bitmap();
-            let pitch = bmp.pitch();
-            let width = bmp.width() as usize;
-            let rows = bmp.rows() as usize;
-            for row in 0..rows {
-                let start = if pitch >= 0 {
-                    row * pitch as usize
-                } else {
-                    (rows - 1 - row) * (-pitch) as usize
-                };
-                for col in 0..width {
-                    let coverage = bitmap[start + col] as f32 / 255.0;
+        let g = glyph(font, ch, true);
+        if !g.bitmap.is_empty() && g.width > 0 && g.rows > 0 {
+            for row in 0..g.rows as usize {
+                for col in 0..g.width as usize {
+                    let coverage = g.bitmap[row * g.width as usize + col] as f32 / 255.0;
                     if coverage > 0.0 {
                         blend(
                             pixels,
                             stride,
-                            pen as i32 + left + col as i32,
-                            baseline as i32 - top + row as i32,
+                            pen as i32 + g.left + col as i32,
+                            baseline as i32 - g.top + row as i32,
                             250,
                             250,
                             252,
@@ -295,7 +442,7 @@ fn draw_text(
                 }
             }
         }
-        pen += advance as f32;
+        pen += g.advance as f32;
     }
 }
 

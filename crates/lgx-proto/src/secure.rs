@@ -1,15 +1,18 @@
-//! Mandatory authenticated encryption for every TCP connection.
+//! Mandatory authenticated encryption for every lgx connection.
 //!
-//! The existing auth token is used as a pre-shared secret. A fresh X25519
-//! exchange and two random nonces are mixed with it through HKDF-SHA256; the
-//! resulting directional keys encrypt records with AES-256-GCM. The token is
-//! never sent on the wire and a recorded frame cannot be decrypted without it.
+//! QUIC is the transport; this module runs the existing X25519/AES-GCM
+//! application-layer handshake inside the QUIC control stream. QUIC TLS uses an
+//! ephemeral self-signed certificate and the client does not pin it, so the
+//! token (or the one-time pairing code) remains the actual identity and
+//! authentication secret. A recorded record cannot be decrypted without it.
 //!
-//! AES-GCM is hardware accelerated on x86 (AES-NI/VAES). At the stream's few
-//! MB/s the cost is far below the encoder/decoder noise.
+//! The transport is abstracted behind [`Stream`] so the same handshake and
+//! record layer runs over a QUIC stream (and over an in-memory test stream).
+//!
+//! AES-GCM is hardware accelerated on x86 (AES-NI/VAES). At the control/audio
+//! bitrates the cost is far below the encoder/decoder noise.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::io::IoSlice;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -27,6 +30,17 @@ const CHUNK: usize = 32 * 1024;
 pub const MSG_HEADER: usize = 12;
 const MAX_RECORD: usize = 64 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A reliable byte stream carrying the secure record layer. Production uses a
+/// QUIC bidirectional stream; the `test-transport` feature (and unit tests)
+/// additionally provides an in-memory pipe so the crypto layer can be tested
+/// without a network runtime.
+pub trait Stream: Read + Write + Send + Sync {
+    fn try_clone_stream(&self) -> io::Result<Box<dyn Stream>>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn shutdown_stream(&self);
+}
 
 struct KeyLen(usize);
 
@@ -94,7 +108,7 @@ fn derive(
     Ok((c2s, s2c))
 }
 
-fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+fn send_frame(stream: &mut dyn Stream, data: &[u8]) -> io::Result<()> {
     if data.len() > 1024 {
         return Err(io::Error::other("secure handshake frame too large"));
     }
@@ -102,7 +116,7 @@ fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
     stream.write_all(data)
 }
 
-fn recv_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+fn recv_frame(stream: &mut dyn Stream) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     stream.read_exact(&mut len)?;
     let n = u32::from_le_bytes(len) as usize;
@@ -115,7 +129,7 @@ fn recv_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
 }
 
 struct SendState {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     key: aead::LessSafeKey,
     nonce: u64,
     /// Reused per chunk so a 160 fps stream does not allocate per frame.
@@ -123,7 +137,7 @@ struct SendState {
 }
 
 struct RecvState {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     key: aead::LessSafeKey,
     nonce: u64,
     buf: Vec<u8>,
@@ -134,15 +148,15 @@ pub struct Secure {
     recv: Mutex<RecvState>,
     /// Raw clone used only for shutdown; taking the send/recv locks here
     /// would deadlock while the reader is blocked in read_exact.
-    shutdown: TcpStream,
+    shutdown: Box<dyn Stream>,
 }
 
 impl Secure {
-    fn build(stream: TcpStream, send_key: [u8; 32], recv_key: [u8; 32]) -> io::Result<Self> {
+    fn build(stream: Box<dyn Stream>, send_key: [u8; 32], recv_key: [u8; 32]) -> io::Result<Self> {
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
-        let recv_stream = stream.try_clone()?;
-        let shutdown = stream.try_clone()?;
+        let recv_stream = stream.try_clone_stream()?;
+        let shutdown = stream.try_clone_stream()?;
         Ok(Self {
             send: Mutex::new(SendState {
                 stream,
@@ -263,7 +277,7 @@ impl Secure {
             .map_err(|_| crypto_err())?;
             *nonce = nonce.checked_add(1).ok_or_else(crypto_err)?;
             write_parts(
-                stream,
+                &mut **stream,
                 &[&total.to_le_bytes(), &(buf.len() as u32).to_le_bytes(), buf],
             )?;
             Ok(())
@@ -310,7 +324,7 @@ impl Secure {
     }
 
     pub fn close(&self) {
-        let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
+        self.shutdown.shutdown_stream();
     }
 
     /// Set a timeout on the receive half. Used before the first AUTH/HELLO so
@@ -320,7 +334,7 @@ impl Secure {
             .recv
             .lock()
             .map_err(|_| io::Error::other("secure recv lock"))?;
-        st.stream.set_read_timeout(timeout)
+        st.stream.as_ref().set_read_timeout(timeout)
     }
 }
 
@@ -354,21 +368,19 @@ fn send_plain_locked(st: &mut SendState, plain: &[u8]) -> io::Result<()> {
         *nonce = nonce.checked_add(1).ok_or_else(crypto_err)?;
         if idx == 0 {
             write_parts(
-                stream,
+                &mut **stream,
                 &[&total.to_le_bytes(), &(buf.len() as u32).to_le_bytes(), buf],
             )?;
         } else {
-            write_parts(stream, &[&(buf.len() as u32).to_le_bytes(), buf])?;
+            write_parts(&mut **stream, &[&(buf.len() as u32).to_le_bytes(), buf])?;
         }
     }
     Ok(())
 }
 
-/// Writes the record length, the chunk length and the sealed chunk with one
-/// syscall. With `TCP_NODELAY` two separate writes become two TCP segments per
-/// message, which doubles the packet count of the input and video paths.
-fn write_parts(stream: &mut TcpStream, parts: &[&[u8]]) -> io::Result<()> {
-    use std::io::Write;
+/// Writes the record length, the chunk lengths and the sealed chunk, using a
+/// vectored write where the underlying transport supports one.
+fn write_parts(stream: &mut dyn Write, parts: &[&[u8]]) -> io::Result<()> {
     let mut idx = 0;
     let mut off = 0;
     while idx < parts.len() {
@@ -405,30 +417,7 @@ fn write_parts(stream: &mut TcpStream, parts: &[&[u8]]) -> io::Result<()> {
     Ok(())
 }
 
-/// Bound the kernel's unsent queue: a slow receiver must not accumulate
-/// hundreds of milliseconds of video before the userspace drop policy sees it.
-/// Linux-only; a no-op elsewhere.
-pub fn set_low_latency(stream: &TcpStream) {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        use std::os::fd::AsRawFd;
-        // libc does not expose TCP_NOTSENT_LOWAT on every target.
-        const TCP_NOTSENT_LOWAT: libc::c_int = 25;
-        let bytes: libc::c_int = 32 * 1024;
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            TCP_NOTSENT_LOWAT,
-            &bytes as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of_val(&bytes) as libc::socklen_t,
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = stream;
-}
-
-fn start_handshake(stream: &TcpStream) -> io::Result<()> {
-    stream.set_nodelay(true)?;
+fn start_handshake(stream: &dyn Stream) -> io::Result<()> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     Ok(())
@@ -436,17 +425,17 @@ fn start_handshake(stream: &TcpStream) -> io::Result<()> {
 
 /// Send the public client id before the encrypted handshake. The id is not
 /// secret; it selects the per-client token in the server registry.
-pub fn client_handshake_id(mut stream: TcpStream, id: &str, token: &str) -> io::Result<Secure> {
+pub fn client_handshake_id(stream: Box<dyn Stream>, id: &str, token: &str) -> io::Result<Secure> {
     if id.is_empty() || id.len() > 128 || id.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
         return Err(io::Error::other("bad client id"));
     }
-    stream.set_nodelay(true)?;
+    let mut stream = stream;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    send_frame(&mut stream, id.as_bytes())?;
+    send_frame(&mut *stream, id.as_bytes())?;
     client_handshake(stream, token)
 }
 
-pub fn server_read_id(stream: &mut TcpStream) -> io::Result<String> {
+pub fn server_read_id(stream: &mut dyn Stream) -> io::Result<String> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let data = recv_frame(stream)?;
     let id = String::from_utf8(data).map_err(|_| io::Error::other("bad client id"))?;
@@ -456,8 +445,9 @@ pub fn server_read_id(stream: &mut TcpStream) -> io::Result<String> {
     Ok(id)
 }
 
-pub fn client_handshake(mut stream: TcpStream, token: &str) -> io::Result<Secure> {
-    start_handshake(&stream)?;
+pub fn client_handshake(stream: Box<dyn Stream>, token: &str) -> io::Result<Secure> {
+    let mut stream = stream;
+    start_handshake(stream.as_ref())?;
     let rng = SystemRandom::new();
     let private = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
         .map_err(|_| crypto_err())?;
@@ -471,8 +461,8 @@ pub fn client_handshake(mut stream: TcpStream, token: &str) -> io::Result<Secure
     msg.extend_from_slice(MAGIC);
     msg.extend_from_slice(&client_pub);
     msg.extend_from_slice(&client_random);
-    send_frame(&mut stream, &msg)?;
-    let response = recv_frame(&mut stream)?;
+    send_frame(&mut *stream, &msg)?;
+    let response = recv_frame(&mut *stream)?;
     if response.len() != 68 || &response[..4] != MAGIC {
         return Err(io::Error::other("bad secure handshake response"));
     }
@@ -490,9 +480,10 @@ pub fn client_handshake(mut stream: TcpStream, token: &str) -> io::Result<Secure
     Secure::build(stream, c2s, s2c)
 }
 
-pub fn server_handshake(mut stream: TcpStream, token: &str) -> io::Result<Secure> {
-    start_handshake(&stream)?;
-    let request = recv_frame(&mut stream)?;
+pub fn server_handshake(stream: Box<dyn Stream>, token: &str) -> io::Result<Secure> {
+    let mut stream = stream;
+    start_handshake(stream.as_ref())?;
+    let request = recv_frame(&mut *stream)?;
     if request.len() != 68 || &request[..4] != MAGIC {
         return Err(io::Error::other("bad secure handshake request"));
     }
@@ -520,7 +511,7 @@ pub fn server_handshake(mut stream: TcpStream, token: &str) -> io::Result<Secure
     response.extend_from_slice(MAGIC);
     response.extend_from_slice(&server_pub);
     response.extend_from_slice(&server_random);
-    send_frame(&mut stream, &response)?;
+    send_frame(&mut *stream, &response)?;
     Secure::build(stream, s2c, c2s)
 }
 
@@ -528,25 +519,22 @@ pub fn server_handshake(mut stream: TcpStream, token: &str) -> io::Result<Secure
 mod tests {
     use super::*;
     use crate::msg;
-    use std::net::TcpListener;
+    use crate::pipe::pipe_pair;
 
     #[test]
     fn roundtrip() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (client_stream, server_stream) = pipe_pair();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let secure = server_handshake(stream, "test-token").unwrap();
+            let secure = server_handshake(Box::new(server_stream), "test-token").unwrap();
             let (m, p) = secure.recv_msg().unwrap();
             assert_eq!(m.typ, 1);
             assert_eq!(p, b"hello");
-            secure.send_msg(Msg::new(3, 0, 5, 0), b"world").unwrap();
+            secure.send_msg(Msg::new(msg::CLIP_DATA, 0, 5, 0), b"world").unwrap();
         });
-        let stream = TcpStream::connect(addr).unwrap();
-        let secure = client_handshake(stream, "test-token").unwrap();
+        let secure = client_handshake(Box::new(client_stream), "test-token").unwrap();
         secure.send_msg(Msg::new(1, 0, 5, 0), b"hello").unwrap();
         let (m, p) = secure.recv_msg().unwrap();
-        assert_eq!(m.typ, 3);
+        assert_eq!(m.typ, msg::CLIP_DATA);
         assert_eq!(p, b"world");
         server.join().unwrap();
     }
@@ -555,58 +543,49 @@ mod tests {
     /// framing must stay identical to what `send_msg` wrote.
     #[test]
     fn raw_receive_keeps_the_header_in_front() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (client_stream, server_stream) = pipe_pair();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let secure = server_handshake(stream, "raw-token").unwrap();
+            let secure = server_handshake(Box::new(server_stream), "raw-token").unwrap();
             let (m, buf) = secure.recv_msg_raw().unwrap();
-            assert_eq!(m.typ, msg::VIDEO);
+            assert_eq!(m.typ, msg::CLIP_DATA);
             assert_eq!(&buf[..MSG_HEADER], &m.to_bytes());
             assert_eq!(&buf[MSG_HEADER..], b"payload");
             secure.send_bytes(b"done").unwrap();
         });
-        let stream = TcpStream::connect(addr).unwrap();
-        let secure = client_handshake(stream, "raw-token").unwrap();
-        secure.send_msg(Msg::new(msg::VIDEO, 0, 7, 0), b"payload").unwrap();
+        let secure = client_handshake(Box::new(client_stream), "raw-token").unwrap();
+        secure.send_msg(Msg::new(msg::CLIP_DATA, 0, 7, 0), b"payload").unwrap();
         assert_eq!(secure.recv_bytes().unwrap(), b"done");
         server.join().unwrap();
     }
 
     #[test]
     fn large_record_is_chunked() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (client_stream, server_stream) = pipe_pair();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let secure = server_handshake(stream, "large-token").unwrap();
+            let secure = server_handshake(Box::new(server_stream), "large-token").unwrap();
             let (m, p) = secure.recv_msg().unwrap();
-            assert_eq!(m.typ, 3);
+            assert_eq!(m.typ, msg::CLIP_DATA);
             assert_eq!(p.len(), 70 * 1024);
             assert!(p.iter().all(|b| *b == 0xAB));
-            secure.send_msg(Msg::new(3, 0, 70 * 1024, 0), &p).unwrap();
+            secure.send_msg(Msg::new(msg::CLIP_DATA, 0, 70 * 1024, 0), &p).unwrap();
         });
-        let stream = TcpStream::connect(addr).unwrap();
-        let secure = client_handshake(stream, "large-token").unwrap();
+        let secure = client_handshake(Box::new(client_stream), "large-token").unwrap();
         let payload = vec![0xAB; 70 * 1024];
-        secure.send_msg(Msg::new(3, 0, 70 * 1024, 0), &payload).unwrap();
+        secure.send_msg(Msg::new(msg::CLIP_DATA, 0, 70 * 1024, 0), &payload).unwrap();
         let (m, p) = secure.recv_msg().unwrap();
-        assert_eq!(m.typ, 3);
+        assert_eq!(m.typ, msg::CLIP_DATA);
         assert_eq!(p, payload);
         server.join().unwrap();
     }
 
     #[test]
     fn wrong_token_is_rejected() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (client_stream, server_stream) = pipe_pair();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let secure = server_handshake(stream, "server-token").unwrap();
+            let secure = server_handshake(Box::new(server_stream), "server-token").unwrap();
             secure.recv_msg().is_err()
         });
-        let stream = TcpStream::connect(addr).unwrap();
-        let secure = client_handshake(stream, "client-token").unwrap();
+        let secure = client_handshake(Box::new(client_stream), "client-token").unwrap();
         let _ = secure.send_msg(Msg::new(1, 0, 5, 0), b"hello");
         assert!(server.join().unwrap());
     }

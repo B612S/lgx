@@ -1,8 +1,8 @@
-//! End-to-end protocol sessions over the real secure transport: the video
-//! port's AUTH/HELLO/keymap sequence and the audio port's token + AUDIO_SYNC
-//! preamble with raw and LGXA-framed PCM.
+//! End-to-end protocol sessions over the secure record layer (using the
+//! test-only in-memory transport): the control port's AUTH/HELLO/keymap
+//! sequence and the audio port's token + AUDIO_SYNC preamble with raw and
+//! LGXA-framed PCM. The real QUIC path is covered by `quic.rs`.
 
-use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 
@@ -10,21 +10,16 @@ use lgx_client::hid::evdev_from_scancode;
 use lgx_proto::{auth, codec, decode_rich, encode_rich, file, msg, secure, Msg};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SERVER_TIME: u64 = 1_700_000_000_000;
 
-fn listener() -> (TcpListener, std::net::SocketAddr) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    (listener, addr)
-}
 
 #[test]
-fn video_session_negotiates_and_carries_frames_input_and_clipboard() {
-    let (listener, addr) = listener();
+fn control_session_negotiates_and_carries_messages_input_and_clipboard() {
+    let (client_stream, mut stream) = lgx_proto::pipe::pipe_pair();
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
         let id = secure::server_read_id(&mut stream).unwrap();
         assert_eq!(id, "archlinux");
-        let secure = secure::server_handshake(stream, TOKEN).unwrap();
+        let secure = secure::server_handshake(Box::new(stream), TOKEN).unwrap();
         secure.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
         let (auth_msg, token) = secure.recv_msg().unwrap();
@@ -39,10 +34,11 @@ fn video_session_negotiates_and_carries_frames_input_and_clipboard() {
         assert_eq!(keymap.typ, msg::KEYMAP);
         assert_eq!(&payload[..4], b"map!");
 
-        secure.send_msg(Msg::new(msg::VIDEO, 0, 7, 0), b"frame-0").unwrap();
-        let (idr, _) = secure.recv_msg().unwrap();
-        assert_eq!(idr.typ, msg::IDR);
-        secure.send_msg(Msg::new(msg::VIDEO, 0, 7, 0), b"frame-1").unwrap();
+        secure
+            .send_msg(Msg::new(msg::PONG, 0, 8, 0), &SERVER_TIME.to_le_bytes())
+            .unwrap();
+        let (ready, _) = secure.recv_msg().unwrap();
+        assert_eq!(ready.typ, msg::VIDEO_READY);
 
         let (key, _) = secure.recv_msg().unwrap();
         assert_eq!((key.typ, key.code, key.a), (msg::KEY, 30, 1));
@@ -65,8 +61,7 @@ fn video_session_negotiates_and_carries_frames_input_and_clipboard() {
         secure.send_msg(Msg::new(msg::CLIP_DATA, 0, 2, 0), b"ok").unwrap();
     });
 
-    let stream = std::net::TcpStream::connect(addr).unwrap();
-    let secure = secure::client_handshake_id(stream, "archlinux", TOKEN).unwrap();
+    let secure = secure::client_handshake_id(Box::new(client_stream), "archlinux", TOKEN).unwrap();
     secure.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     secure
         .send_msg(Msg::new(msg::AUTH, 0, TOKEN.len() as i32, 0), TOKEN.as_bytes())
@@ -78,11 +73,9 @@ fn video_session_negotiates_and_carries_frames_input_and_clipboard() {
     let (hello, _) = secure.recv_msg().unwrap();
     assert_eq!((hello.typ, hello.code, hello.a, hello.b), (msg::HELLO, codec::HEVC, 1920, 1080));
 
-    let (video, first) = secure.recv_msg().unwrap();
-    assert_eq!((video.typ, first.as_slice()), (msg::VIDEO, b"frame-0".as_slice()));
-    secure.send_msg(Msg::new(msg::IDR, 0, 0, 0), &[]).unwrap();
-    let (video, second) = secure.recv_msg().unwrap();
-    assert_eq!((video.typ, second.as_slice()), (msg::VIDEO, b"frame-1".as_slice()));
+    let (pong, stamp) = secure.recv_msg().unwrap();
+    assert_eq!((pong.typ, stamp.as_slice()), (msg::PONG, SERVER_TIME.to_le_bytes().as_slice()));
+    secure.send_msg(Msg::new(msg::VIDEO_READY, 0, 0, 0), &[]).unwrap();
 
     let code = evdev_from_scancode(4).expect("a is mapped");
     secure.send_msg(Msg::new(msg::KEY, code, 1, 0), &[]).unwrap();
@@ -109,14 +102,13 @@ fn video_session_negotiates_and_carries_frames_input_and_clipboard() {
 
 #[test]
 fn audio_port_authenticates_then_frames_raw_and_lgxa_pcm() {
-    let (listener, addr) = listener();
+    let (client_stream, mut stream) = lgx_proto::pipe::pipe_pair();
     let pcm = vec![0x11u8; 3840];
     let server_pcm = pcm.clone();
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
         let id = secure::server_read_id(&mut stream).unwrap();
         assert_eq!(id, "macbook");
-        let secure = secure::server_handshake(stream, TOKEN).unwrap();
+        let secure = secure::server_handshake(Box::new(stream), TOKEN).unwrap();
         secure.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
         // The audio port repeats the token inside the record layer.
@@ -135,8 +127,7 @@ fn audio_port_authenticates_then_frames_raw_and_lgxa_pcm() {
         secure.send_bytes(&lgxa).unwrap();
     });
 
-    let stream = std::net::TcpStream::connect(addr).unwrap();
-    let secure = secure::client_handshake_id(stream, "macbook", TOKEN).unwrap();
+    let secure = secure::client_handshake_id(Box::new(client_stream), "macbook", TOKEN).unwrap();
     secure.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     secure.send_bytes(TOKEN.as_bytes()).unwrap();
     secure.send_msg(Msg::new(msg::AUDIO_SYNC, 0, 0, 0), &[]).unwrap();
@@ -155,19 +146,17 @@ fn audio_port_authenticates_then_frames_raw_and_lgxa_pcm() {
 
 #[test]
 fn audio_port_rejects_a_wrong_token_before_any_pcm() {
-    let (listener, addr) = listener();
+    let (client_stream, mut stream) = lgx_proto::pipe::pipe_pair();
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
         let _ = secure::server_read_id(&mut stream).unwrap();
-        let secure = secure::server_handshake(stream, TOKEN).unwrap();
+        let secure = secure::server_handshake(Box::new(stream), TOKEN).unwrap();
         let token = secure.recv_bytes().unwrap();
         assert!(!auth::eq(std::str::from_utf8(&token).unwrap(), TOKEN));
         // The real server closes the connection here; mimic that.
         secure.close();
     });
 
-    let stream = std::net::TcpStream::connect(addr).unwrap();
-    let secure = secure::client_handshake_id(stream, "macbook", TOKEN).unwrap();
+    let secure = secure::client_handshake_id(Box::new(client_stream), "macbook", TOKEN).unwrap();
     secure.send_bytes(b"wrong-token").unwrap();
     server.join().unwrap();
     secure.set_read_timeout(Some(Duration::from_secs(1))).unwrap();

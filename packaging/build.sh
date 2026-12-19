@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the lgx packages.
 #
-# Usage: packaging/build.sh [lgx-client|lgx-server ...]
+# Usage: packaging/build.sh [lgx-client ...]
 #
 # The source tarball is written to packaging/, makepkg's src/pkg work trees go
 # to target/pkgbuild/, and the finished packages land in the project root.
@@ -12,7 +12,7 @@ trap 'rm -f "$root"/packaging/*/PKGBUILD.sha256' EXIT
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 
 if [ "$#" -eq 0 ]; then
-  set -- lgx-client lgx-server
+  set -- lgx-client
 fi
 
 "$root/packaging/make-source.sh"

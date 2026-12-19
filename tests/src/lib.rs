@@ -4,12 +4,13 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 
-use lgx_proto::secure::{self, Secure};
+use lgx_proto::pipe::{pipe_pair, PipeStream};
+use lgx_proto::secure::{self, Secure, Stream};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -62,39 +63,35 @@ impl Drop for EnvVar {
     }
 }
 
-/// An accepted client/server socket pair on loopback.
-pub fn raw_pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let accept = thread::spawn(move || listener.accept().expect("accept").0);
-    let client = TcpStream::connect(addr).expect("connect");
-    let server = accept.join().expect("accept thread");
-    (client, server)
+/// A connected in-memory client/server stream pair for the secure-layer
+/// tests. Production uses QUIC; this is the test-only `Stream` implementation.
+pub fn raw_pair() -> (PipeStream, PipeStream) {
+    pipe_pair()
 }
 
-/// Runs the secure handshake for a client and a server over loopback.
+/// Runs the secure handshake for a client and a server over an in-memory pipe.
 /// With `id`, the public client-id frame is exchanged first (as on the wire).
 pub fn handshake_pair(id: Option<&str>, token: &str) -> (Secure, Secure) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
+    let (client_stream, server_stream) = pipe_pair();
     let token_owned = token.to_string();
     let server_token = token_owned.clone();
     let client_id = id.map(str::to_string);
     let server_id = client_id.clone();
     let server_thread = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = server_stream;
         if let Some(expected) = server_id {
             let got = secure::server_read_id(&mut stream).expect("server read id");
             assert_eq!(got, expected);
         }
-        secure::server_handshake(stream, &server_token).expect("server handshake")
+        secure::server_handshake(Box::new(stream), &server_token).expect("server handshake")
     });
-    let client_stream = TcpStream::connect(addr).expect("connect");
     let client = match client_id.as_deref() {
         Some(id) => {
-            secure::client_handshake_id(client_stream, id, &token_owned).expect("client handshake")
+            secure::client_handshake_id(Box::new(client_stream), id, &token_owned).expect("client handshake")
         }
-        None => secure::client_handshake(client_stream, &token_owned).expect("client handshake"),
+        None => {
+            secure::client_handshake(Box::new(client_stream), &token_owned).expect("client handshake")
+        }
     };
     let server = server_thread.join().expect("server thread");
     (client, server)
@@ -104,69 +101,109 @@ pub fn handshake_pair(id: Option<&str>, token: &str) -> (Secure, Secure) {
 /// itself succeeds (the token only enters the HKDF), and the first record then
 /// fails to authenticate.
 pub fn handshake_pair_tokens(client_token: &str, server_token: &str) -> (Secure, Secure) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
+    let (client_stream, server_stream) = pipe_pair();
     let server_token = server_token.to_string();
     let server_thread = thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("accept");
-        secure::server_handshake(stream, &server_token).expect("server handshake")
+        secure::server_handshake(Box::new(server_stream), &server_token).expect("server handshake")
     });
-    let client_stream = TcpStream::connect(addr).expect("connect");
-    let client = secure::client_handshake(client_stream, client_token).expect("client handshake");
+    let client =
+        secure::client_handshake(Box::new(client_stream), client_token).expect("client handshake");
     let server = server_thread.join().expect("server thread");
     (client, server)
+}
+
+/// A stream that flips one client-to-server byte at a fixed offset after the
+/// handshake. Used to prove the record layer rejects tampering.
+struct TamperStream {
+    inner: PipeStream,
+    offset: Arc<AtomicUsize>,
+    flip_at: usize,
+    flipped: Arc<AtomicBool>,
+}
+
+impl TamperStream {
+    fn new(inner: PipeStream, flip_at: usize) -> Self {
+        Self {
+            inner,
+            offset: Arc::new(AtomicUsize::new(0)),
+            flip_at,
+            flipped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Clone for TamperStream {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            offset: Arc::clone(&self.offset),
+            flip_at: self.flip_at,
+            flipped: Arc::clone(&self.flipped),
+        }
+    }
+}
+
+impl Read for TamperStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Write for TamperStream {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut bytes = data.to_vec();
+        let offset = self.offset.load(Ordering::SeqCst);
+        if !self.flipped.load(Ordering::SeqCst)
+            && self.flip_at >= offset
+            && self.flip_at - offset < bytes.len()
+        {
+            bytes[self.flip_at - offset] ^= 0x40;
+            self.flipped.store(true, Ordering::SeqCst);
+        }
+        let n = self.inner.write(&bytes)?;
+        self.offset.fetch_add(n, Ordering::SeqCst);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Stream for TamperStream {
+    fn try_clone_stream(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(self.clone()))
+    }
+
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
+
+    fn shutdown_stream(&self) {
+        self.inner.shutdown_stream();
+    }
 }
 
 /// Corrupts exactly one byte of the client-to-server stream after the
 /// handshake and returns both ends. The byte is flipped after `flip_at` bytes
 /// of the client direction, which must be past the handshake frames.
 pub fn handshake_pair_tampered(token: &str, flip_at: usize) -> (Secure, Secure) {
-    let real = TcpListener::bind("127.0.0.1:0").expect("real bind");
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
-    let real_addr = real.local_addr().expect("real addr");
-    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let (client_stream, server_stream) = pipe_pair();
     let token_owned = token.to_string();
-
     let server = thread::spawn(move || {
-        let (stream, _) = real.accept().expect("real accept");
-        secure::server_handshake(stream, &token_owned).expect("server handshake")
+        secure::server_handshake(Box::new(server_stream), &token_owned).expect("server handshake")
     });
-    thread::spawn(move || {
-        let (client_side, _) = proxy_listener.accept().expect("proxy accept");
-        let server_side = TcpStream::connect(real_addr).expect("proxy connect");
-        let c2s = forward(client_side.try_clone().unwrap(), server_side.try_clone().unwrap(), flip_at);
-        let s2c = forward(server_side, client_side, usize::MAX);
-        let _ = c2s.join();
-        let _ = s2c.join();
-    });
-
-    let client_stream = TcpStream::connect(proxy_addr).expect("client connect");
-    let client = secure::client_handshake(client_stream, token).expect("client handshake");
+    let client = secure::client_handshake(
+        Box::new(TamperStream::new(client_stream, flip_at)),
+        token,
+    )
+    .expect("client handshake");
     let server = server.join().expect("server thread");
     (client, server)
-}
-
-fn forward(mut from: TcpStream, mut to: TcpStream, flip_at: usize) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        let mut offset = 0usize;
-        let mut flipped = false;
-        loop {
-            let n = match from.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if !flipped && flip_at >= offset && flip_at - offset < n {
-                buf[flip_at - offset] ^= 0x40;
-                flipped = true;
-            }
-            offset = offset.saturating_add(n);
-            if to.write_all(&buf[..n]).is_err() {
-                break;
-            }
-        }
-        let _ = to.shutdown(std::net::Shutdown::Write);
-    })
 }
 
 /// A reader that returns one byte per call, exercising `read_exact`.

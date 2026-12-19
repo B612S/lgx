@@ -302,7 +302,10 @@ impl Renderer {
         let ext_mem_fd = has(ash::khr::external_memory_fd::NAME);
         let ext_dmabuf = has(ash::ext::external_memory_dma_buf::NAME);
         let ext_modifier = has(ash::ext::image_drm_format_modifier::NAME);
-        let dmabuf_capable = ext_mem_fd && ext_dmabuf && ext_modifier;
+        // dma-buf import is a Linux DRM concept. macOS and Windows decoders
+        // hand the renderer CPU NV12 frames instead.
+        let dmabuf_capable =
+            cfg!(target_os = "linux") && ext_mem_fd && ext_dmabuf && ext_modifier;
         eprintln!(
             "lgx-client: dma-buf import {} (external_memory_fd={ext_mem_fd}, dma_buf={ext_dmabuf}, drm_modifier={ext_modifier})",
             if dmabuf_capable { "available" } else { "unavailable" }

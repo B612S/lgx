@@ -4,9 +4,10 @@
  * struct layouts: it is compiled against the headers that are actually
  * installed.  It offers exactly what the renderer needs:
  *
- *   - VAAPI decoding (hardware) when a DRM render node is available;
- *   - every decoded frame exported as dma-buf planes (zero copy) via
- *     av_hwframe_map(AV_PIX_FMT_DRM_PRIME);
+ *   - hardware decoding through VAAPI, CUDA/NVDEC, Vulkan Video, VideoToolbox
+ *     or D3D11VA depending on the platform and --decoder choice;
+ *   - on Linux, decoded hardware frames exported as dma-buf planes (zero
+ *     copy) via av_hwframe_map(AV_PIX_FMT_DRM_PRIME);
  *   - a CPU NV12 fallback for software decoding or hosts where the export
  *     is not supported.
  *
@@ -25,15 +26,19 @@
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#if defined(__linux__)
 #include <libavutil/hwcontext_drm.h>
+#endif
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 
+#if defined(__linux__)
 #define LGX_DRM_FORMAT_NV12 0x3231564e /* 'NV12' */
 #define LGX_DRM_FORMAT_R8 0x20203852   /* 'R8  ' */
 #define LGX_DRM_FORMAT_GR88 0x38385247 /* 'GR88' */
 #define LGX_DRM_MOD_INVALID 0x00ffffffffffffffULL
-#define LGX_MAX_PLANES AV_DRM_MAX_PLANES
+#endif
+#define LGX_MAX_PLANES 4
 
 typedef struct LgxFrameInfo {
     int kind; /* 1 = dma-buf planes, 2 = CPU NV12 */
@@ -61,7 +66,8 @@ typedef struct LgxDec LgxDec;
 void lgx_dec_close(LgxDec *d);
 void lgx_dec_free_frame(void *handle);
 
-/* backend: 0 = software, 1 = VAAPI, 2 = CUDA/NVDEC, 3 = Vulkan Video */
+/* backend: 0 = software, 1 = VAAPI, 2 = CUDA/NVDEC, 3 = Vulkan Video,
+ *          4 = VideoToolbox, 5 = D3D11VA */
 struct LgxDec {
     AVCodecContext *ctx;
     AVBufferRef *hw;
@@ -91,6 +97,8 @@ static enum AVPixelFormat pick_format(AVCodecContext *ctx, const enum AVPixelFor
     if (d && d->backend == 1) want = AV_PIX_FMT_VAAPI;
     if (d && d->backend == 2) want = AV_PIX_FMT_CUDA;
     if (d && d->backend == 3) want = AV_PIX_FMT_VULKAN;
+    if (d && d->backend == 4) want = AV_PIX_FMT_VIDEOTOOLBOX;
+    if (d && d->backend == 5) want = AV_PIX_FMT_D3D11;
     if (want != AV_PIX_FMT_NONE) {
         for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
             if (*p == want) return want;
@@ -123,11 +131,17 @@ LgxDec *lgx_dec_open(int backend, const char *device, int want_dmabuf, int threa
     d->backend = backend;
     d->ctx->opaque = d;
 
-    if (backend == 1 || backend == 2 || backend == 3) {
+    if (backend >= 1 && backend <= 5) {
         enum AVHWDeviceType type = backend == 1 ? AV_HWDEVICE_TYPE_VAAPI
                                   : backend == 2 ? AV_HWDEVICE_TYPE_CUDA
-                                                 : AV_HWDEVICE_TYPE_VULKAN;
-        const char *hw_name = backend == 1 ? "VAAPI" : backend == 2 ? "CUDA" : "Vulkan";
+                                  : backend == 3 ? AV_HWDEVICE_TYPE_VULKAN
+                                  : backend == 4 ? AV_HWDEVICE_TYPE_VIDEOTOOLBOX
+                                                 : AV_HWDEVICE_TYPE_D3D11VA;
+        const char *hw_name = backend == 1 ? "VAAPI"
+                            : backend == 2 ? "CUDA"
+                            : backend == 3 ? "Vulkan"
+                            : backend == 4 ? "VideoToolbox"
+                                           : "D3D11VA";
         const char *dev = (device && device[0]) ? device : NULL;
         if (av_hwdevice_ctx_create(&d->hw, type, dev, NULL, 0) < 0) {
             snprintf(
@@ -214,6 +228,7 @@ static LgxOwned *owned_new(AVFrame *f, AVFrame *va, uint8_t *buf) {
     return o;
 }
 
+#if defined(__linux__)
 static int map_dmabuf(LgxDec *d, AVFrame *src, LgxFrameInfo *out, void **handle) {
     AVFrame *drm = av_frame_alloc();
     if (!drm) {
@@ -280,6 +295,17 @@ static int map_dmabuf(LgxDec *d, AVFrame *src, LgxFrameInfo *out, void **handle)
     *handle = own;
     return 1;
 }
+#else
+/* No dma-buf on this platform: every hardware frame is transferred to CPU
+ * NV12 by to_cpu(). */
+static int map_dmabuf(LgxDec *d, AVFrame *src, LgxFrameInfo *out, void **handle) {
+    (void)d;
+    (void)src;
+    (void)out;
+    (void)handle;
+    return 0;
+}
+#endif
 
 static int to_cpu(LgxDec *d, AVFrame *f, LgxFrameInfo *out, void **handle) {
     AVFrame *sw = NULL;

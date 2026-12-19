@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Shared wire protocol for lgx"
 
+[features]
+# Test-only transport implementation; production uses the QUIC stream.
+test-transport = []
+
 [dependencies]
 libc = "0.2"
 ring = "0.17"

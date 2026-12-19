@@ -25,16 +25,50 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 pub fn path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("lgx").join("client.conf")
+    crate::platform::config_dir().join("client.conf")
 }
+
+#[cfg(not(windows))]
+fn private_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(windows)]
+fn private_dir(_dir: &std::path::Path) {}
+
+fn create_private(path: &std::path::Path) -> io::Result<std::fs::File> {
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn private_file(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(windows)]
+fn private_file(_path: &std::path::Path) {}
 
 pub fn validate_name(name: &str) -> io::Result<()> {
     if name.is_empty()
@@ -237,7 +271,7 @@ impl Config {
         let p = path();
         if let Some(dir) = p.parent() {
             fs::create_dir_all(dir)?;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            private_dir(dir);
         }
         let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for (full, value) in &self.values {
@@ -271,15 +305,10 @@ impl Config {
                 out.push_str(&format!("{key} = {value}\n"));
             }
         }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&p)?;
+        let mut f = create_private(&p)?;
         f.write_all(out.as_bytes())?;
         f.sync_all()?;
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+        private_file(&p);
         Ok(())
     }
 }

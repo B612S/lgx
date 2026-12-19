@@ -2,15 +2,79 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("lgx").join("token")
+    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(base).join("lgx").join("token");
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("lgx").join("token")
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|h| PathBuf::from(h).join("AppData/Roaming"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("lgx").join("token")
+    }
+}
+
+#[cfg(not(windows))]
+fn restrict(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if path.exists() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(windows)]
+fn restrict(_path: &std::path::Path) {}
+
+fn open_private(path: &std::path::Path) -> io::Result<std::fs::File> {
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+    }
+}
+
+fn write_private(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = open_private(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    restrict(path);
+    Ok(())
+}
+
+fn read_private(path: &std::path::Path) -> Option<String> {
+    restrict(path);
+    std::fs::read_to_string(path).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -20,17 +84,14 @@ pub struct Credentials {
 }
 
 fn harden() {
-    let path = config_path();
-    if path.exists() {
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    restrict(&config_path());
 }
 
 /// Client credentials. One line is the legacy global token (`default`);
 /// two lines are `<id>` and `<token>`.
 pub fn load_credentials() -> Option<Credentials> {
     harden();
-    let text = std::fs::read_to_string(config_path()).ok()?;
+    let text = read_private(&config_path())?;
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next()?.to_string();
     match lines.next() {
@@ -56,45 +117,18 @@ pub fn save_credentials(id: &str, token: &str) -> io::Result<()> {
 }
 
 fn save_two(id: &str, token: &str) -> io::Result<()> {
-    let path = config_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?;
-    f.write_all(format!("{id}\n{token}\n").as_bytes())?;
-    f.sync_all()?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    write_private(&config_path(), format!("{id}\n{token}\n").as_bytes())
 }
 
 pub fn load() -> Option<String> {
     harden();
-    std::fs::read_to_string(config_path())
-        .ok()
+    read_private(&config_path())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
 pub fn save(token: &str) -> io::Result<()> {
-    let path = config_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?;
-    f.write_all(format!("{token}\n").as_bytes())?;
-    f.sync_all()?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    write_private(&config_path(), format!("{token}\n").as_bytes())
 }
 
 fn random_hex(bytes: usize) -> String {

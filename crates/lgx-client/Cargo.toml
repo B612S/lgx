@@ -3,22 +3,45 @@ name = "lgx-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "lgx client: hardware HEVC decode and zero-copy presentation"
+description = "lgx client: cross-platform hardware HEVC decode and zero-copy presentation"
 
 [dependencies]
 lgx-vkvideo = { path = "../lgx-vkvideo" }
 lgx-caps = { path = "../lgx-caps" }
-wl-clipboard-rs = "0.9.5"
 lgx-proto = { path = "../lgx-proto" }
+lgx-quic = { path = "../lgx-quic" }
 libc = "0.2"
 sdl3 = { version = "0.16", features = ["ash"] }
+bitflags = "2"
+ash = { version = "0.38", features = ["loaded"] }
+ringbuf = "0.4"
+claxon = "0.4.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wl-clipboard-rs = "0.9.5"
 xkbcommon = "0.8"
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-scanner = "0.31"
-bitflags = "2"
-ash = { version = "0.38", features = ["loaded"] }
 freetype-rs = "0.38"
 pipewire = { version = "0.10", features = ["v0_3_49"] }
-ringbuf = "0.4"
-claxon = "0.4.3"
+
+# The OSD uses the system font via fontdue outside Linux; Linux keeps FreeType
+# plus fontconfig so the hinting matches the KDE/Qt style.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+fontdue = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -56,5 +56,5 @@ if [ -f "$PLIST" ]; then
         sleep 2
         launchctl bootstrap "gui/$(id -u)" "$PLIST"
     fi
-    echo "lgx-server restarted via lgx-launcher"
+    echo "LGX Server restarted via lgx-launcher"
 fi

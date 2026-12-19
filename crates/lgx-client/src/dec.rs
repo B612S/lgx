@@ -1,10 +1,11 @@
 //! In-process HEVC decoding with hardware surfaces.
 //!
-//! Frames arrive from the network, go straight into libavcodec (VAAPI when the
-//! host has a usable render node) and leave either as dma-buf planes that the
-//! GL renderer imports without touching the CPU, or as NV12 pixels for the
-//! fallback path. No helper process, no pipes, no readback in the hardware
-//! path.
+//! Frames arrive from the network, go straight into libavcodec (VAAPI,
+//! CUDA/NVDEC, Vulkan Video, VideoToolbox or D3D11VA) and leave either as
+//! dma-buf planes that the Vulkan renderer imports without touching the CPU
+//! (Linux only), or as NV12 pixels for the fallback path. No helper process
+//! and no pipes; macOS and Windows hardware frames are transferred to CPU
+//! NV12 by the shim.
 //!
 //! A single decoder thread owns the codec; the window thread takes the newest
 //! frame from [`Sink`] and drops whatever it did not pick up, so a slow render
@@ -51,6 +52,8 @@ pub enum Backend {
     Vaapi,
     Cuda,
     Vulkan,
+    VideoToolbox,
+    D3d11va,
 }
 
 impl Backend {
@@ -60,6 +63,8 @@ impl Backend {
             Backend::Vaapi => 1,
             Backend::Cuda => 2,
             Backend::Vulkan => 3,
+            Backend::VideoToolbox => 4,
+            Backend::D3d11va => 5,
         }
     }
 
@@ -69,6 +74,8 @@ impl Backend {
             Backend::Vaapi => "VAAPI",
             Backend::Cuda => "CUDA/NVDEC",
             Backend::Vulkan => "Vulkan Video",
+            Backend::VideoToolbox => "VideoToolbox",
+            Backend::D3d11va => "D3D11VA",
         }
     }
 }
@@ -206,7 +213,7 @@ pub struct Decoder {
 impl Decoder {
     /// `device`: `None` forces software decoding, `Some("")` lets FFmpeg pick a
     /// VAAPI render node, `Some(path)` pins one. `want_dmabuf` must be false
-    /// when there is no GL context to import the planes into.
+    /// when there is no Vulkan dma-buf import path for the planes.
     pub fn open(backend: Backend, device: Option<&str>, want_dmabuf: bool) -> io::Result<Self> {
         let cdev = match device {
             Some(s) => Some(CString::new(s).map_err(|e| io::Error::other(e.to_string()))?),
@@ -311,8 +318,8 @@ impl Decoder {
 #[allow(dead_code)]
 impl Frame {
     /// Copies a dma-buf frame into CPU NV12. This is the escape hatch for a
-    /// host whose EGL cannot import the decoder's surfaces; the GL renderer
-    /// calls it once and then stops trying dma-buf imports.
+    /// host whose Vulkan device cannot import the decoder's surfaces; the
+    /// renderer calls it once and then stops trying dma-buf imports.
     pub fn download(&self) -> io::Result<Frame> {
         let Pixels::Dmabuf(d) = &self.pixels else {
             return Err(io::Error::other("frame is already on the CPU"));

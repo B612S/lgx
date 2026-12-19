@@ -1,12 +1,17 @@
-//! Client networking: one TCP stream for HEVC video, input and clipboard.
+//! Client networking over QUIC.
+//!
+//! One bidirectional QUIC stream carries the authenticated control record
+//! layer (input, clipboard, cursor, clock/control); HEVC access units arrive
+//! as unreliable QUIC application datagrams on the same connection. There is
+//! no TCP and no raw-UDP fallback.
 
-use std::net::TcpStream;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lgx_proto::secure::{self, Secure};
-use lgx_proto::{codec, file, msg, Msg};
+use lgx_proto::{codec, file, msg, video, Msg};
 
 use crate::dec::Chunk;
 
@@ -97,7 +102,7 @@ pub struct Conn {
     secure: Arc<Secure>,
     pub last_remote: Arc<Mutex<String>>,
     pub bytes: AtomicU64,
-    /// VIDEO messages received (before any queueing).
+    /// Video access units received (before any queueing).
     pub videos: AtomicU64,
     /// Set by the reader when the server closes or the stream fails.
     pub closed: std::sync::atomic::AtomicBool,
@@ -162,14 +167,11 @@ impl Conn {
         Some((local_us() as i64 - local_capture) as f32 / 1000.0)
     }
 
-    /// Ask for UDP video. Called once the decoder exists: datagrams that
-    /// arrive while the decoder is still initialising would fill the small
-    /// pre-decode queue and make the client skip until the next keyframe.
-    /// Old servers ignore the message and keep video on TCP.
-    pub fn ask_video_udp(&self) {
-        if std::env::var_os("LGX_NO_UDP").is_none() {
-            let _ = self.send(Msg::new(msg::UDP_VIDEO, 0, 0, 0), &[]);
-        }
+    /// Tell the server the decoder is open and it may start sending video as
+    /// QUIC datagrams. The server forces an IDR first. There is no fallback
+    /// transport: if the QUIC datagrams do not work, video does not work.
+    pub fn ask_video_ready(&self) {
+        let _ = self.send(Msg::new(msg::VIDEO_READY, 0, 0, 0), &[]);
     }
 
     /// Consumes a display-mode change announced by the server.
@@ -187,9 +189,9 @@ impl Conn {
         self.bytes.swap(0, Ordering::Relaxed)
     }
 
-    /// Shuts the socket down so the reader thread leaves recv_msg() and drops
-    /// the video sender, which lets the decoder thread exit before GL/CUDA
-    /// teardown.
+    /// Closes the QUIC connection so the reader and video threads leave
+    /// their blocking calls, which lets the decoder thread exit before
+    /// GL/CUDA teardown.
     pub fn close(&self) {
         self.secure.close();
     }
@@ -204,9 +206,9 @@ pub fn connect(
     decoder_ready: Arc<std::sync::atomic::AtomicBool>,
     clipboard: ClipPolicy,
 ) -> std::io::Result<(Arc<Conn>, Hello)> {
-    let stream = TcpStream::connect(addr)?;
-    let peer = stream.peer_addr()?;
-    let secure = Arc::new(secure::client_handshake_id(stream, client_id, token)?);
+    let session = lgx_quic::Session::connect(addr)?;
+    let stream = session.open_stream()?;
+    let secure = Arc::new(secure::client_handshake_id(Box::new(stream), client_id, token)?);
     secure.send_msg(
         Msg::new(msg::AUTH, 0, token.len() as i32, 0),
         token.as_bytes(),
@@ -255,65 +257,50 @@ pub fn connect(
     let conn_for_reader = conn.clone();
     std::thread::Builder::new()
         .name("lgx-reader".into())
-        .spawn(move || reader(secure, conn_for_reader, lr, video, decoder_ready, clipboard, peer))
+        .spawn(move || reader(secure, conn_for_reader, lr, clipboard))
         .expect("reader thread");
+    let video_conn = conn.clone();
+    let video_ready = decoder_ready.clone();
+    std::thread::Builder::new()
+        .name("lgx-video".into())
+        .spawn(move || video_datagrams(session, video_conn, video, video_ready))
+        .expect("video thread");
     Ok((conn, hello))
 }
 
 
-/// Raise a UDP socket buffer. The kernel caps this at net.core.{r,w}mem_max;
-/// a lower value is still better than the default.
-fn set_socket_buffer(sock: &std::net::UdpSocket, opt: libc::c_int, bytes: libc::c_int) {
-    use std::os::fd::AsRawFd;
-    unsafe {
-        libc::setsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_SOCKET,
-            opt,
-            &bytes as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-}
-
-/// Reassemble HEVC access units from video datagrams.
+/// Reassemble HEVC access units from QUIC video datagrams.
 ///
-/// Fragments are not retransmitted by the network: a fragment that never
-/// arrived is asked for again over the control stream (NACK) and the server
-/// answers from a small cache of recently sent datagrams. The repair arrives a
-/// few milliseconds after the newer frame started, so completed access units
-/// are held in a two-slot reorder buffer: emitting them in frame order keeps
-/// the decoder happy while a repair is in flight.
-fn udp_video(
+/// QUIC datagrams are unreliable and unordered. A lost fragment loses the
+/// frame; there is no NACK and no TCP fallback. When a fragment is missing or
+/// a frame gap appears, the receiver drops its partial state, asks for an IDR
+/// over the QUIC control stream and waits for the next complete keyframe.
+fn video_datagrams(
+    session: lgx_quic::Session,
     conn: Arc<Conn>,
-    sock: std::net::UdpSocket,
-    rx: lgx_proto::udp::Rx,
     video: Arc<ChunkQueue>,
+    decoder_ready: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    use std::sync::atomic::Ordering;
-
     struct Partial {
-        id: u32,
         count: u16,
         got: u16,
         parts: Vec<Option<Vec<u8>>>,
         ts: u64,
         bytes: usize,
-        last_rx: std::time::Instant,
-        nacks: u8,
+        keyframe: bool,
+        last_rx: Instant,
     }
 
     impl Partial {
-        fn new(id: u32, count: u16, ts: u64) -> Self {
+        fn new(count: u16, ts: u64, keyframe: bool) -> Self {
             Self {
-                id,
                 count,
                 got: 0,
                 parts: (0..count).map(|_| None).collect(),
                 ts,
                 bytes: 0,
-                last_rx: std::time::Instant::now(),
-                nacks: 0,
+                keyframe,
+                last_rx: Instant::now(),
             }
         }
 
@@ -326,17 +313,8 @@ fn udp_video(
                 self.bytes += data.len();
                 self.parts[idx] = Some(data);
                 self.got += 1;
-                self.last_rx = std::time::Instant::now();
+                self.last_rx = Instant::now();
             }
-        }
-
-        fn missing(&self) -> Vec<u16> {
-            self.parts
-                .iter()
-                .enumerate()
-                .filter(|(_, part)| part.is_none())
-                .map(|(i, _)| i as u16)
-                .collect()
         }
 
         fn into_au(self) -> Vec<u8> {
@@ -348,191 +326,206 @@ fn udp_video(
         }
     }
 
-    fn request_idr(conn: &Conn, last: &mut Option<std::time::Instant>) {
-        if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50)) {
-            *last = Some(std::time::Instant::now());
+    fn request_idr(conn: &Conn, last: &mut Option<Instant>) {
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
+            *last = Some(Instant::now());
             let _ = conn.send(Msg::new(msg::IDR, 0, 0, 0), &[]);
         }
     }
 
-    /// Emit completed frames in id order. A frame stays queued while an older
-    /// one is still being repaired; the caller drops stale partials, so this
-    /// cannot wait forever.
-    fn pump(
-        ready: &mut std::collections::BTreeMap<u32, Partial>,
-        partials: &[Partial],
-        video: &ChunkQueue,
-        conn: &Conn,
-        dump: &mut Option<Option<std::fs::File>>,
-        last_idr: &mut Option<std::time::Instant>,
-    ) -> bool {
-        while let Some((&id, _)) = ready.iter().next() {
-            if partials.iter().any(|p| p.id < id) {
-                break;
-            }
-            let p = ready.remove(&id).expect("queued frame");
-            conn.bytes.fetch_add(p.bytes as u64, Ordering::Relaxed);
-            let ts = p.ts;
-            let au = p.into_au();
-            if let Some(Some(file)) = dump.as_mut() {
-                use std::io::Write;
-                let _ = file.write_all(&au);
-            }
-            let chunk = Chunk {
-                data: au,
-                off: 0,
-                at: std::time::Instant::now(),
-                capture_us: ts,
-            };
-            if video.push(chunk) {
-                request_idr(conn, last_idr);
-            }
-        }
-        true
-    }
-
     let mut dump = std::env::var_os("LGX_DUMP_BITSTREAM").map(|path| {
         let _ = std::fs::File::create(&path);
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .ok()
+        std::fs::OpenOptions::new().append(true).open(path).ok()
     });
-    let mut buf = vec![0u8; lgx_proto::udp::MAX_DATAGRAM];
-    // Incomplete frames, oldest first; only the newest one grows, the older
-    // one is waiting for its retransmitted fragments.
-    let mut partials: Vec<Partial> = Vec::new();
-    // Completed frames waiting for an older repair to finish.
-    let mut ready: std::collections::BTreeMap<u32, Partial> = std::collections::BTreeMap::new();
-    let mut last_id = 0u32;
-    let mut last_idr: Option<std::time::Instant> = None;
+    let mut frames: BTreeMap<u32, Partial> = BTreeMap::new();
+    let mut next_expected: Option<u32> = None;
+    let mut waiting_key = true;
+    let mut gap_since: Option<Instant> = None;
+    let mut last_idr: Option<Instant> = None;
+    let mut last_stale_check = Instant::now();
+
+    let reset = |frames: &mut BTreeMap<u32, Partial>,
+                 next_expected: &mut Option<u32>,
+                 waiting_key: &mut bool,
+                 gap_since: &mut Option<Instant>,
+                 last_idr: &mut Option<Instant>| {
+        frames.clear();
+        *next_expected = None;
+        *waiting_key = true;
+        *gap_since = None;
+        request_idr(&conn, last_idr);
+    };
 
     loop {
         if conn.closed.load(Ordering::Relaxed) {
-            return;
+            break;
         }
-        let n = match sock.recv(&mut buf) {
-            Ok(n) => n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                let now = std::time::Instant::now();
-                // Ask for missing fragments of any frame that has gone quiet.
-                for p in partials.iter_mut() {
-                    if !p.complete()
-                        && p.nacks < 2
-                        && now.duration_since(p.last_rx).as_millis() >= 2
-                    {
-                        let missing = p.missing();
-                        let mut nack = Vec::with_capacity(6 + 2 * missing.len());
-                        nack.extend_from_slice(&p.id.to_le_bytes());
-                        nack.extend_from_slice(&(missing.len() as u16).to_le_bytes());
-                        for idx in &missing {
-                            nack.extend_from_slice(&idx.to_le_bytes());
-                        }
-                        if std::env::var_os("LGX_DEBUG_NACK").is_some() {
-                            eprintln!(
-                                "lgx-client: NACK frame {} for {} fragment(s)",
-                                p.id,
-                                missing.len()
-                            );
-                        }
-                        let _ = conn.send(Msg::new(msg::NACK, 0, nack.len() as i32, 0), &nack);
-                        p.nacks += 1;
-                        p.last_rx = now;
+        match session.recv_datagram_timeout(Duration::from_millis(2)) {
+            Ok(Some(buf)) => {
+                if !decoder_ready.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let Some(header) = video::Header::decode(&buf) else {
+                    continue;
+                };
+                if let Some(expected) = next_expected {
+                    // A late fragment of a frame that has already been
+                    // emitted can never help; ignore it.
+                    if header.frame_id < expected {
+                        continue;
                     }
                 }
-                // Give up on a frame only after both repair rounds failed.
-                let before = partials.len();
-                partials.retain(|p| {
-                    !(!p.complete()
-                        && p.nacks >= 2
-                        && now.duration_since(p.last_rx).as_millis() >= 15)
-                });
-                if partials.len() != before {
-                    request_idr(&conn, &mut last_idr);
+                if waiting_key && !header.is_keyframe() {
+                    continue;
                 }
-                if !pump(
-                    &mut ready,
-                    &partials,
-                    &video,
-                    &conn,
-                    &mut dump,
+                if frames.len() >= 8 && !frames.contains_key(&header.frame_id) {
+                    reset(
+                        &mut frames,
+                        &mut next_expected,
+                        &mut waiting_key,
+                        &mut gap_since,
+                        &mut last_idr,
+                    );
+                    continue;
+                }
+                let partial = frames
+                    .entry(header.frame_id)
+                    .or_insert_with(|| Partial::new(header.frag_count, header.ts_us, header.is_keyframe()));
+                partial.fill(header.frag_idx as usize, buf[video::HEADER_LEN..].to_vec());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("lgx-client: video datagrams: {e}");
+                break;
+            }
+        }
+
+        let now = Instant::now();
+        if now.duration_since(last_stale_check) >= Duration::from_millis(2) {
+            last_stale_check = now;
+            // A frame that stopped receiving fragments is lost; newer frames
+            // cannot be decoded without it, so resync to the next keyframe.
+            let stale = frames
+                .values()
+                .any(|p| !p.complete() && now.duration_since(p.last_rx) > Duration::from_millis(15));
+            if stale {
+                reset(
+                    &mut frames,
+                    &mut next_expected,
+                    &mut waiting_key,
+                    &mut gap_since,
                     &mut last_idr,
-                ) {
-                    return;
+                );
+            }
+        }
+
+        // Accept a complete keyframe first after a loss or at startup.
+        if waiting_key {
+            let key_id = frames
+                .iter()
+                .find(|(_, p)| p.complete() && p.keyframe)
+                .map(|(&id, _)| id);
+            if let Some(id) = key_id {
+                frames.retain(|&k, _| k >= id);
+                let done = frames.remove(&id).expect("present keyframe");
+                gap_since = None;
+                let ts = done.ts;
+                let au = done.into_au();
+                if let Some(Some(file)) = dump.as_mut() {
+                    let _ = std::io::Write::write_all(file, &au);
                 }
-                continue;
-            }
-            Err(_) => return,
-        };
-        let Some((header, range)) = rx.open(&mut buf[..n]) else {
-            continue;
-        };
-        if header.frame_id < last_id && !partials.iter().any(|p| p.id == header.frame_id) {
-            // A late fragment of a frame that was already given up.
-            continue;
-        }
-        if header.frame_id > last_id {
-            last_id = header.frame_id;
-            // Keep at most two frames in flight: the previous one waiting for
-            // repairs and the current one. Anything older is lost.
-            partials.retain(|p| p.id + 2 > header.frame_id);
-            partials.push(Partial::new(
-                header.frame_id,
-                header.frag_count,
-                header.ts_us,
-            ));
-        }
-        let Some(p) = partials.iter_mut().find(|p| p.id == header.frame_id) else {
-            continue;
-        };
-        p.fill(header.frag_idx as usize, buf[range].to_vec());
-        if p.complete() {
-            if let Some(pos) = partials.iter().position(|q| q.id == header.frame_id) {
-                let done = partials.remove(pos);
-                ready.insert(done.id, done);
+                conn.bytes.fetch_add(au.len() as u64, Ordering::Relaxed);
+                conn.videos.fetch_add(1, Ordering::Relaxed);
+                let chunk = Chunk {
+                    data: au,
+                    off: 0,
+                    at: Instant::now(),
+                    capture_us: ts,
+                };
+                let evicted = video.push(chunk);
+                waiting_key = false;
+                next_expected = Some(id.wrapping_add(1));
+                if evicted {
+                    reset(
+                        &mut frames,
+                        &mut next_expected,
+                        &mut waiting_key,
+                        &mut gap_since,
+                        &mut last_idr,
+                    );
+                }
             }
         }
-        if !pump(
-            &mut ready,
-            &partials,
-            &video,
-            &conn,
-            &mut dump,
-            &mut last_idr,
-        ) {
-            return;
+        if !waiting_key {
+            while let Some(expected) = next_expected {
+                match frames.get(&expected) {
+                    Some(p) if p.complete() => {
+                        let done = frames.remove(&expected).expect("present");
+                        gap_since = None;
+                        let ts = done.ts;
+                        let au = done.into_au();
+                        if let Some(Some(file)) = dump.as_mut() {
+                            let _ = std::io::Write::write_all(file, &au);
+                        }
+                        conn.bytes.fetch_add(au.len() as u64, Ordering::Relaxed);
+                        conn.videos.fetch_add(1, Ordering::Relaxed);
+                        let chunk = Chunk {
+                            data: au,
+                            off: 0,
+                            at: Instant::now(),
+                            capture_us: ts,
+                        };
+                        let evicted = video.push(chunk);
+                        next_expected = Some(expected.wrapping_add(1));
+                        if evicted {
+                            reset(
+                                &mut frames,
+                                &mut next_expected,
+                                &mut waiting_key,
+                                &mut gap_since,
+                                &mut last_idr,
+                            );
+                            break;
+                        }
+                    }
+                    Some(_) => {
+                        gap_since = None;
+                        break;
+                    }
+                    None => {
+                        let newer = frames.keys().any(|&id| id > expected);
+                        if newer {
+                            let since = *gap_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() > Duration::from_millis(15) {
+                                reset(
+                                    &mut frames,
+                                    &mut next_expected,
+                                    &mut waiting_key,
+                                    &mut gap_since,
+                                    &mut last_idr,
+                                );
+                            }
+                        } else {
+                            gap_since = None;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
+    conn.closed.store(true, Ordering::Relaxed);
+    video.close();
 }
 
 fn reader(
     secure: Arc<Secure>,
     conn: Arc<Conn>,
     last_remote: Arc<Mutex<String>>,
-    video: Arc<ChunkQueue>,
-    decoder_ready: Arc<std::sync::atomic::AtomicBool>,
     clipboard: ClipPolicy,
-    peer: std::net::SocketAddr,
 ) {
-    // Set once the server offered UDP video; the socket lives in its own
-    // thread, this flag only keeps a second offer from starting another one.
-    let mut udp_started = false;
-    // The queue keeps latency bounded by evicting the oldest access unit, so a
-    // slow decoder must not block or drop the reader. An eviction breaks the
-    // reference chain, so ask for an IDR (at most twice a second).
-    let mut last_idr_request: Option<std::time::Instant> = None;
     // Incoming file clipboard transfer.
     let mut incoming_file: Option<(String, u64, Vec<u8>)> = None;
-    // Test hook: write the received Annex-B access units to a file.
-    let mut dump = std::env::var_os("LGX_DUMP_BITSTREAM").map(|path| {
-        eprintln!("lgx-client: dumping the bitstream to {}", path.to_string_lossy());
-        std::fs::File::create(path)
-    });
     loop {
         let (m, payload) = match secure.recv_msg_raw() {
             Ok(v) => v,
@@ -551,83 +544,6 @@ fn reader(
                 if w > 0 && h > 0 {
                     *conn.resize.lock().unwrap() = Some((w, h, m.code as u32));
                 }
-            }
-            msg::VIDEO => {
-                if let Some(Ok(file)) = dump.as_mut() {
-                    let _ = std::io::Write::write_all(file, body);
-                }
-                conn.bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
-                conn.videos.fetch_add(1, Ordering::Relaxed);
-                // The decoder takes a moment to open (NVDEC/Vulkan init). Do
-                // not queue the stream into it before that: the queue would
-                // overflow, evict, break the reference chain and make the
-                // client ask for a keyframe it does not need yet. The first
-                // access unit after readiness is an IDR anyway.
-                if !decoder_ready.load(Ordering::Relaxed) {
-                    continue;
-                }
-                // 48-bit capture timestamp in microseconds, 0 if the server
-                // does not timestamp video.
-                let capture_us = ((m.code as u64) << 32) | (m.b as u32 as u64);
-                let chunk = Chunk {
-                    data: payload,
-                    off: secure::MSG_HEADER,
-                    at: std::time::Instant::now(),
-                    capture_us,
-                };
-                if video.push(chunk) {
-                    // The decoder is waiting for a keyframe now, so ask
-                    // promptly; the floor only stops a request storm.
-                    let due = last_idr_request
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50));
-                    if due {
-                        last_idr_request = Some(std::time::Instant::now());
-                        let _ = conn.send(Msg::new(msg::IDR, 0, 0, 0), &[]);
-                    }
-                }
-            }
-            msg::VIDEO_UDP => {
-                if udp_started || std::env::var_os("LGX_NO_UDP").is_some() {
-                    continue;
-                }
-                if body.len() < lgx_proto::udp::KEY_LEN {
-                    eprintln!("lgx-client: short UDP video offer");
-                    continue;
-                }
-                let mut key = [0u8; lgx_proto::udp::KEY_LEN];
-                key.copy_from_slice(&body[..lgx_proto::udp::KEY_LEN]);
-                let addr = std::net::SocketAddr::new(peer.ip(), m.code);
-                let sock = match std::net::UdpSocket::bind(("0.0.0.0", 0)) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("lgx-client: udp socket: {e}");
-                        continue;
-                    }
-                };
-                let rx = match lgx_proto::udp::Rx::new(&key) {
-                    Ok(rx) => rx,
-                    Err(e) => {
-                        eprintln!("lgx-client: udp key: {e}");
-                        continue;
-                    }
-                };
-                // A full keyframe is a few hundred kilobytes and arrives as a
-                // burst of datagrams; the default 200 KiB receive buffer
-                // would drop most of it.
-                set_socket_buffer(&sock, libc::SO_RCVBUF, 8 << 20);
-                // The server cannot know our ephemeral port; one hello from it
-                // tells it where to send, and it keeps using TCP until then.
-                let _ = sock.send_to(b"LGXUhello", addr);
-                // A short timeout lets the receiver notice a fragment that
-                // never arrived and NACK it before the next frame's burst.
-                let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(2)));
-                udp_started = true;
-                eprintln!("lgx-client: video over UDP {addr}");
-                let conn2 = conn.clone();
-                let video2 = video.clone();
-                let _ = std::thread::Builder::new()
-                    .name("lgx-udp".into())
-                    .spawn(move || udp_video(conn2, sock, rx, video2));
             }
             msg::CLIP_DATA_HTML => {
                 if !clipboard.allows(body.len()) {
@@ -730,8 +646,6 @@ fn reader(
         }
     }
     conn.closed.store(true, Ordering::Relaxed);
-    // Let the decoder thread leave its blocking pop.
-    video.close();
 }
 
 /// Frames buffered between the reader and the decoder. Six frames at 120 Hz
@@ -888,4 +802,3 @@ mod tests {
         assert!(!p.allows(1));
     }
 }
-

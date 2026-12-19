@@ -9,7 +9,7 @@
 # The unpacked image lives in target/archimg (git-ignored) and is reused; the
 # package set is installed once, inside the image.
 #
-#   scripts/check-container.sh            # build + tests + C helpers
+#   scripts/check-container.sh            # client clippy + build + tests
 #
 # Environment: KEEP_IMAGE=1 keeps the extracted root filesystem for debugging.
 set -eu
@@ -107,7 +107,7 @@ EOF
   pacman -Syu --config /tmp/pacman.conf --noconfirm --needed \
     nodejs git rust gcc pkgconf clang \
     ffmpeg sdl3 vulkan-headers vulkan-icd-loader mesa \
-    libxkbcommon pipewire libva libpulse wl-clipboard \
+    libxkbcommon pipewire wl-clipboard \
     qt6-base freetype2 ttf-dejavu >/dev/null
 fi
 export HOME=/root CARGO_TARGET_DIR=/build CARGO_HOME=/root/.cargo

@@ -5,7 +5,6 @@
 //! are stored in the profile.
 
 use std::io;
-use std::net::TcpStream;
 
 use lgx_proto::secure;
 
@@ -13,9 +12,9 @@ pub fn run(addr: &str, code: &str) -> io::Result<(String, String, u16, u16)> {
     if code.is_empty() {
         return Err(io::Error::other("--pair-code must not be empty"));
     }
-    let stream = TcpStream::connect(addr)?;
-    stream.set_nodelay(true)?;
-    let secure = secure::client_handshake(stream, code)?;
+    let session = lgx_quic::Session::connect(addr)?;
+    let stream = session.open_stream()?;
+    let secure = secure::client_handshake(Box::new(stream), code)?;
     let raw = secure.recv_bytes()?;
     let text = String::from_utf8(raw)
         .map_err(|_| io::Error::other("bad credentials from server"))?;
